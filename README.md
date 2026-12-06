@@ -74,3 +74,5 @@ mayapy tests/maya_assets.py
 ```
 
 Оригінал `UnlockNormals.py`, Buliarca Cristian, 2013, використано як функціональний референс. Реалізація Smart Unlock використовує Maya API та пакетні команди Maya. [Autodesk: PySide6](https://help.autodesk.com/cloudhelp/2026/ENU/Maya-DEVHELP/files/Maya-Python-API/Maya_DEVHELP_Maya_Python_API_Working_with_PySide_in_Maya_html.html) · [Autodesk: workspaceControl](https://help.autodesk.com/cloudhelp/2026/ENU/Maya-Tech-Docs/CommandsPython/workspaceControl.html)
+
+Ліцензія: [MIT](LICENSE).
