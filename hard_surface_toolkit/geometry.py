@@ -1,0 +1,414 @@
+"""World-space measurements and undoable modeling operations for Maya meshes."""
+
+import math
+import re
+from collections import defaultdict
+
+import maya.api.OpenMaya as om
+from maya import cmds
+
+from .assets import components as _components, ensure_local, shape_paths as _shape_paths, undo
+from .units import from_centimeters, parse_length
+
+
+BEVEL_PROFILES = {"Chamfer": (1, 1.0), "Soft": (2, 1.0), "Round": (4, 1.0)}  # segments, depth
+BEVEL_DEPTH_RANGE = (-1.0, 1.0)
+BEVEL_SEGMENT_RANGE = (1, 32)
+_DEGENERATE_LENGTH_CM = 1e-10
+ZERO_AREA_CM2 = 1e-8
+SHORT_EDGE_CM = 1e-5
+SEVERITY = ("Error", "Warning", "Info")
+ISSUES = {"Non-manifold edges": "Error", "Non-manifold vertices": "Error", "Lamina faces": "Error",
+          "Zero-area faces": "Error", "Zero-length edges": "Warning", "N-gons": "Warning", "Open borders": "Info"}
+_TRANSFORM_AXES = "xyz"
+
+
+def _axis_index(axis):
+    axis = axis.lower()
+    if len(axis) != 1 or axis not in _TRANSFORM_AXES:
+        raise ValueError("Choose X, Y, or Z.")
+    return _TRANSFORM_AXES.index(axis)
+
+
+def _dag(path):
+    selection = om.MSelectionList()
+    selection.add(path)
+    return selection.getDagPath(0)
+
+
+def _mesh_paths(paths):
+    meshes = []
+    for path in paths:
+        dag = _dag(path)
+        if dag.hasFn(om.MFn.kMesh):
+            if not om.MFnDagNode(dag).isIntermediateObject:
+                meshes.append(dag.fullPathName())
+        elif dag.hasFn(om.MFn.kTransform):
+            meshes.extend(cmds.listRelatives(path, shapes=True, noIntermediate=True, type="mesh", fullPath=True) or [])
+    if not meshes:
+        raise ValueError("Select at least one polygon mesh.")
+    return list(dict.fromkeys(meshes))
+
+
+def _transform_paths(paths):
+    transforms = []
+    for path in _mesh_paths(paths):
+        dag = _dag(path)
+        dag.pop()
+        if dag.isInstanced():
+            raise ValueError("Modeling actions require transforms with a single DAG path.")
+        transforms.append(dag.fullPathName())
+    return list(dict.fromkeys(transforms))
+
+
+def _parentmost(paths):
+    return [path for path in paths if not any(path.startswith(other + "|") for other in paths if other != path)]
+
+
+def _ensure_settable(paths, *attributes):
+    for path in paths:
+        for attribute in attributes:
+            channel = f"{path}.{attribute}"
+            if not cmds.getAttr(channel, settable=True):
+                raise ValueError(f"Unlock or disconnect {channel} before running this action.")
+
+
+def _bounds_cm(paths):
+    box = om.MBoundingBox()
+    has_points = False
+    for path in _mesh_paths(paths):
+        points = om.MFnMesh(_dag(path)).getPoints(om.MSpace.kWorld)
+        has_points = has_points or bool(len(points))
+        for point in points:
+            box.expand(point)
+    if not has_points:
+        raise ValueError("The selected meshes have no vertices.")
+    return {
+        "min": (box.min.x, box.min.y, box.min.z),
+        "max": (box.max.x, box.max.y, box.max.z),
+        "size": (box.width, box.height, box.depth),
+    }
+
+
+def bounds(paths, unit="cm"):
+    """Return world-space minimum, maximum, and XYZ size for the chosen meshes."""
+    return {
+        key: tuple(from_centimeters(value, unit) for value in values)
+        for key, values in _bounds_cm(paths).items()
+    }
+
+
+def _active_components(component_type):
+    selection = om.MGlobal.getActiveSelectionList()
+    iterator = om.MItSelectionList(selection, component_type)
+    components = []
+    while not iterator.isDone():
+        dag, component = iterator.getComponent()
+        if not component.isNull() and component.hasFn(component_type):
+            ids = om.MFnSingleIndexedComponent(component).getElements()
+            components.extend((dag.fullPathName(), index) for index in ids)
+        iterator.next()
+    return list(dict.fromkeys(components))
+
+
+def vertex_distance(unit="cm"):
+    vertices = _active_components(om.MFn.kMeshVertComponent)
+    if len(vertices) != 2:
+        raise ValueError("Select exactly two polygon vertices.")
+    points = [om.MFnMesh(_dag(path)).getPoint(index, om.MSpace.kWorld) for path, index in vertices]
+    return from_centimeters(points[0].distanceTo(points[1]), unit)
+
+
+def _edge_points(path, index):
+    mesh = om.MFnMesh(_dag(path))
+    vertices = mesh.getEdgeVertices(index)
+    return vertices, tuple(mesh.getPoint(vertex, om.MSpace.kWorld) for vertex in vertices)
+
+
+def edge_length(unit="cm"):
+    edges = _active_components(om.MFn.kMeshEdgeComponent)
+    if len(edges) != 1:
+        raise ValueError("Select exactly one polygon edge.")
+    _, (start, end) = _edge_points(*edges[0])
+    return from_centimeters(start.distanceTo(end), unit)
+
+
+def edge_angle():
+    """Return the corner angle for meeting edges, or the smaller angle between disjoint edges."""
+    edges = _active_components(om.MFn.kMeshEdgeComponent)
+    if len(edges) != 2:
+        raise ValueError("Select exactly two polygon edges.")
+    first, second = [_edge_points(*edge) for edge in edges]
+    shared = set(first[0]).intersection(second[0]) if edges[0][0] == edges[1][0] else set()
+    meeting = len(shared) == 1
+    vectors = []
+    for vertices, (start, end) in (first, second):
+        if meeting and vertices[1] in shared:
+            start, end = end, start
+        vectors.append(end - start)
+    if min(vector.length() for vector in vectors) <= _DEGENERATE_LENGTH_CM:
+        raise ValueError("The angle is undefined for a zero-length edge.")
+    angle = math.degrees(vectors[0].angle(vectors[1]))
+    return angle if meeting else min(angle, 180 - angle)
+
+
+def surface_area(paths=(), unit="cm"):
+    """Measure selected polygon faces, or all faces on the indicated meshes, in square units."""
+    faces = defaultdict(list)
+    for path, index in _active_components(om.MFn.kMeshPolygonComponent):
+        faces[path].append(index)
+    area = 0.0
+    for path in faces or _mesh_paths(paths):
+        polygons = om.MItMeshPolygon(_dag(path))
+        if faces:
+            for index in faces[path]:
+                polygons.setIndex(index)
+                area += polygons.getArea(om.MSpace.kWorld)
+        else:
+            while not polygons.isDone():
+                area += polygons.getArea(om.MSpace.kWorld)
+                polygons.next()
+    return from_centimeters(area, unit, power=2)
+
+
+def _center(box, axis):
+    return (box["min"][axis] + box["max"][axis]) / 2
+
+
+def _coordinate(box, axis, mode):
+    if mode == "center":
+        return _center(box, axis)
+    if mode in ("min", "max"):
+        return box[mode][axis]
+    raise ValueError("Choose Center, Min, or Max.")
+
+
+def scene_units(value_cm):
+    return om.MDistance(value_cm, om.MDistance.kCentimeters).asUnits(om.MDistance.uiUnit())
+
+
+def centimeters(scene_value):
+    return om.MDistance(scene_value, om.MDistance.uiUnit()).asCentimeters()
+
+
+def fit_size(paths, axis, target, unit="cm"):
+    """Fit the aggregate world extent around its center, scaling each axis uniformly."""
+    index = _axis_index(axis)
+    target_cm = parse_length(target, unit)
+    if target_cm <= 0:
+        raise ValueError("The target size must be greater than zero.")
+    paths = _mesh_paths(paths)
+    transforms = _parentmost(_transform_paths(paths))
+    box = _bounds_cm(paths)
+    size_cm = box["size"][index]
+    if size_cm <= _DEGENERATE_LENGTH_CM:
+        raise ValueError("The selected meshes have no measurable size on this axis.")
+    factor = target_cm / size_cm
+    if not math.isfinite(factor):
+        raise ValueError("The target yields a scale outside the supported range.")
+    if math.isclose(factor, 1.0, rel_tol=1e-10):
+        return factor
+    _ensure_settable(transforms, "scaleX", "scaleY", "scaleZ", "translateX", "translateY", "translateZ")
+    pivot = tuple(scene_units(_center(box, i)) for i in range(3))
+    with undo("Fit size"):
+        cmds.scale(factor, factor, factor, *transforms, relative=True, worldSpace=True, pivot=pivot)
+        actual_cm = _bounds_cm(paths)["size"][index]
+        if not math.isclose(actual_cm, target_cm, rel_tol=1e-6, abs_tol=_DEGENERATE_LENGTH_CM):
+            raise RuntimeError("Maya could not apply the requested size to the selected transforms.")
+    return factor
+
+
+def bevel(width, segments, depth):
+    """Bevel selected edges with an absolute world-space width in scene units. Return the polyBevel3 node."""
+    edges = _active_components(om.MFn.kMeshEdgeComponent)
+    if not edges:
+        raise ValueError("Select polygon edges to bevel.")
+    if width <= 0:
+        raise ValueError("Bevel width must be greater than zero.")
+    components = [f"{path}.e[{index}]" for path, index in edges]
+    with undo("Bevel"):
+        return cmds.polyBevel3(*components, offsetAsFraction=False, offset=width, segments=segments,
+                               depth=depth, worldSpace=True, constructionHistory=True)[0]
+
+
+def bevel_target(node):
+    """The bevel node if it still exists and drives a selected mesh, else None."""
+    if not node or not cmds.objExists(node) or cmds.nodeType(node) != "polyBevel3":
+        return None
+    selected = set(cmds.ls(selection=True, objectsOnly=True, long=True) or [])
+    meshes = cmds.ls(cmds.listHistory(node, future=True) or [], type="mesh", long=True) or []
+    return node if any(mesh in selected or mesh.rsplit("|", 1)[0] in selected for mesh in meshes) else None
+
+
+def edit_bevel(node, width, segments, depth):
+    if width <= 0:
+        raise ValueError("Bevel width must be greater than zero.")
+    with undo("Edit bevel"):
+        cmds.setAttr(node + ".offset", width)
+        cmds.setAttr(node + ".segments", segments)
+        cmds.setAttr(node + ".depth", depth)
+    return node
+
+
+def align(paths, axis, mode="center"):
+    """Align selected transforms to the last transform's chosen world extent."""
+    index = _axis_index(axis)
+    transforms = _transform_paths(paths)
+    if len(transforms) < 2:
+        raise ValueError("Select at least two polygon transforms to align.")
+    if len(_parentmost(transforms)) != len(transforms):
+        raise ValueError("Select transforms that do not contain one another to align.")
+    target = _coordinate(_bounds_cm([transforms[-1]]), index, mode)
+    _ensure_settable(transforms[:-1], "translateX", "translateY", "translateZ")
+    offsets = [(path, target - _coordinate(_bounds_cm([path]), index, mode)) for path in transforms[:-1]]
+    with undo("Align"):
+        for path, offset in offsets:
+            if abs(offset) > _DEGENERATE_LENGTH_CM:
+                vector = [0.0, 0.0, 0.0]
+                vector[index] = scene_units(offset)
+                cmds.move(*vector, path, relative=True, worldSpace=True)
+    return len(offsets)
+
+
+def set_pivot(paths, mode="center", axis="y"):
+    index = _axis_index(axis)
+    transforms = _transform_paths(paths)
+    positions = []
+    for path in transforms:
+        position = [0.0, 0.0, 0.0]
+        if mode != "origin":
+            box = _bounds_cm([path])
+            position = [_center(box, i) for i in range(3)]
+            position[index] = _coordinate(box, index, mode)
+        positions.append((path, tuple(map(scene_units, position))))
+    with undo("Set pivot"):
+        for path, position in positions:
+            cmds.xform(path, worldSpace=True, pivots=position, preserve=True)
+    return len(positions)
+
+
+def mirror_duplicate(paths, axis="x"):
+    """Duplicate the selected hierarchy and reflect its world matrix through the chosen origin plane."""
+    index = _axis_index(axis)
+    transforms = _parentmost(_transform_paths(paths))
+    mirrored = []
+    with undo("Mirror duplicate"):
+        for path in transforms:
+            matrix = cmds.xform(path, query=True, worldSpace=True, matrix=True)
+            for position in range(index, len(matrix), 4):
+                matrix[position] = -matrix[position]
+            name = f":{path.rsplit('|', 1)[-1]}_mirror"
+            duplicate = cmds.duplicate(path, name=name, returnRootsOnly=True)[0]
+            full_path = path.rsplit("|", 1)[0] + "|" + duplicate.rsplit("|", 1)[-1]
+            _ensure_settable([full_path], "scaleX", "scaleY", "scaleZ", "rotateX", "rotateY", "rotateZ",
+                             "translateX", "translateY", "translateZ", "shearXY", "shearXZ", "shearYZ")
+            cmds.xform(full_path, worldSpace=True, matrix=matrix)
+            mirrored.append(full_path)
+    return mirrored
+
+
+def diagnose(paths):
+    """Topology issues across meshes: [(issue, severity, [component names])], errors first, empty kinds omitted."""
+    found = {}
+
+    def add(issue, components):
+        found.setdefault(issue, []).extend(components)
+
+    for path in _mesh_paths(paths):
+        dag = _dag(path)
+        add("Non-manifold edges", cmds.polyInfo(path, nonManifoldEdges=True) or [])
+        add("Non-manifold vertices", cmds.polyInfo(path, nonManifoldVertices=True) or [])
+        add("Lamina faces", cmds.polyInfo(path, laminaFaces=True) or [])
+        zero, ngons = [], []
+        faces = om.MItMeshPolygon(dag)
+        while not faces.isDone():
+            if faces.getArea(om.MSpace.kWorld) < ZERO_AREA_CM2:
+                zero.append(faces.index())
+            if faces.polygonVertexCount() > 4:
+                ngons.append(faces.index())
+            faces.next()
+        short, border = [], []
+        edges = om.MItMeshEdge(dag)
+        while not edges.isDone():
+            if edges.length(om.MSpace.kWorld) < SHORT_EDGE_CM:
+                short.append(edges.index())
+            if edges.onBoundary():
+                border.append(edges.index())
+            edges.next()
+        add("Zero-area faces", _components(path, "f", zero))
+        add("Zero-length edges", _components(path, "e", short))
+        add("N-gons", _components(path, "f", ngons))
+        add("Open borders", _components(path, "e", border))
+    return [(issue, ISSUES[issue], components) for issue, components in
+            sorted(found.items(), key=lambda item: SEVERITY.index(ISSUES[item[0]])) if components]
+
+
+def component_count(components):
+    return len(cmds.ls(components, flatten=True) or [])
+
+
+def live_size(space="World", unit="cm"):
+    """Size of the active selection (objects or components). Local needs one object; returns XYZ in unit."""
+    selection = cmds.ls(selection=True, long=True) or []
+    if not selection:
+        raise ValueError("Select objects or components.")
+    if space == "World":
+        box = cmds.exactWorldBoundingBox(*selection, calculateExactly=True)
+        size_cm = [om.MDistance(box[i + 3] - box[i], om.MDistance.uiUnit()).asCentimeters() for i in range(3)]
+    else:
+        if len(selection) != 1 or "." in selection[0]:
+            raise ValueError("Local size needs one selected object.")
+        shapes = _shape_paths(selection)
+        if len(shapes) != 1:
+            raise ValueError("Local size needs one selected mesh.")
+        shape = shapes[0]
+        local = cmds.getAttr(shape + ".boundingBoxSize")[0]  # shape object space, scene units
+        scale = om.MTransformationMatrix(_dag(shape).inclusiveMatrix()).scale(om.MSpace.kWorld)
+        size_cm = [abs(om.MDistance(value, om.MDistance.uiUnit()).asCentimeters() * factor)
+                   for value, factor in zip(local, scale)]
+    return tuple(from_centimeters(value, unit) for value in size_cm)
+
+
+def rename(paths, base):
+    """Rename mesh transforms, preserving namespaces and reporting Maya's unique names."""
+    base = base.strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", base):
+        raise ValueError("Use a name that starts with a letter or underscore and contains only letters, digits, and underscores.")
+    transforms = _transform_paths(paths)
+    nodes = [_dag(path).node() for path in transforms]
+    indices = sorted(range(len(transforms)), key=lambda index: transforms[index].count("|"), reverse=True)
+    with undo("Rename"):
+        for index in indices:
+            path = transforms[index]
+            leaf = path.rsplit("|", 1)[-1]
+            namespace = leaf.rpartition(":")[0]
+            name = base if len(transforms) == 1 else f"{base}_{index + 1:02d}"
+            name = f":{namespace}:{name}" if namespace else f":{name}"
+            cmds.rename(path, name)
+    return [om.MFnDagNode(node).fullPathName() for node in nodes]
+
+
+def freeze_transforms(paths):
+    transforms = _parentmost(_transform_paths(paths))
+    shapes = [shape for path in transforms
+              for shape in cmds.listRelatives(path, allDescendents=True, type="mesh", fullPath=True) or []]
+    ensure_local(transforms + shapes, "Freeze Transforms")
+    if any(_dag(shape).isInstanced() for shape in shapes):
+        raise ValueError("Freeze requires meshes without instances.")
+    _ensure_settable(transforms, "translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ",
+                     "scaleX", "scaleY", "scaleZ")
+    with undo("Freeze transforms"):
+        cmds.makeIdentity(*transforms, apply=True, translate=True, rotate=True, scale=True)
+    return len(transforms)
+
+
+def reset_transforms(paths):
+    transforms = _transform_paths(paths)
+    _ensure_settable(transforms, "translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ",
+                     "scaleX", "scaleY", "scaleZ")
+    with undo("Reset transforms"):
+        for path in transforms:
+            cmds.setAttr(path + ".translate", 0, 0, 0)
+            cmds.setAttr(path + ".rotate", 0, 0, 0)
+            cmds.setAttr(path + ".scale", 1, 1, 1)
+    return len(transforms)

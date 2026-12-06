@@ -1,0 +1,765 @@
+"""Dock content and toolkit actions."""
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import traceback
+
+from maya import cmds
+from PySide6 import QtCore as Q, QtGui as G, QtWidgets as W
+
+from . import assets, bridge, geometry, normals, units
+from maya.api import OpenMaya as om
+
+from .table import AssetsPage, release_callbacks
+from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, FORM_MAX_WIDTH, GAP, MIN_WIDTH, stylesheet
+
+
+UNITS = ("in", "cm", "mm")
+AXES = ("x", "y", "z")
+DESTRUCTIVE = {"Delete History", "Freeze Transforms", "Reset Transforms"}
+SPACES = ("World", "Local")
+LIVE_DELAY_MS = 150      # live size recomputes this long after the last edit or drag step
+LIVE_WATCH_LIMIT = 64    # selected transforms watched for live size
+HISTORY_FILE = "hardSurfaceToolkitHistory.jsonl"
+HISTORY_KEEP = 200       # entries kept on disk
+HISTORY_ROWS = 6         # entries visible without scrolling
+SEVERITY_COLORS = {"Error": "error", "Warning": "warning", "Info": "muted"}
+
+
+class Toolkit(W.QWidget):
+    def __init__(self, parent=None, *, watch=True, settings=None):
+        super().__init__(parent)
+        self.setObjectName("hardSurfaceToolkitContent")
+        self.setMinimumWidth(MIN_WIDTH)
+        preferences = Path(cmds.internalVar(userPrefDir=True)) / "hardSurfaceToolkit.ini"
+        self.settings = settings or Q.QSettings(str(preferences), Q.QSettings.Format.IniFormat)
+        self.setStyleSheet(stylesheet())
+        self.sections = []
+        self.matrix_callbacks = []
+        self.bevel_node = None
+        self.live_timer = Q.QTimer(self, singleShot=True, interval=LIVE_DELAY_MS)
+        self.live_timer.timeout.connect(self._refresh_size)
+        self.destroyed.connect(lambda *_, c=self.matrix_callbacks: release_callbacks(c, {}))
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.tabs = W.QTabWidget()
+        self.assets = AssetsPage(self.settings, self._asset_menu, self._quick_action)
+        self.tabs.addTab(self.assets, "Assets")
+        self.tabs.addTab(self._measure(), "Measure")
+        self.tabs.addTab(self._model(), "Model")
+        self.tabs.addTab(self._bridge(), "Bridge")
+        index = self.settings.value("tab", 0, type=int)
+        self.tabs.setCurrentIndex(max(0, min(index, self.tabs.count() - 1)))
+        self.tabs.currentChanged.connect(lambda value: self.settings.setValue("tab", value))
+        self.tabs.currentChanged.connect(lambda *_: self._live_selection())
+        self.assets.context_changed.connect(lambda *_: self._live_selection())
+        self.assets.context_changed.connect(lambda *_: self._sync_bevel_unit())
+        self.assets.geometry_changed.connect(lambda: self._measuring() and self.live_timer.start())
+        layout.addWidget(self.tabs, 1)
+        self.status = W.QLineEdit(readOnly=True, placeholderText="No actions yet")
+        self.status.setObjectName("hstStatus")
+        self.status.setAccessibleName("Last action")
+        self.context = W.QLabel()
+        self.context.setObjectName("hstContext")
+        self.context.setAccessibleName("Selection and scene unit")
+        self.context.setAlignment(Q.Qt.AlignmentFlag.AlignRight | Q.Qt.AlignmentFlag.AlignVCenter)
+        self.context.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
+        self.assets.context_changed.connect(self.context.setText)
+        self.assets.context_changed.connect(self.context.setToolTip)
+        status = W.QHBoxLayout()
+        status.setSpacing(0)
+        status.addWidget(self.status, STATUS_STRETCH)
+        status.addWidget(self.context, CONTEXT_STRETCH)
+        layout.addLayout(status)
+        self._apply_sections()
+        if watch:
+            self.assets.start()
+
+    def _say(self, result, failed=False):
+        if self.status.property("failed") != failed:
+            self.status.setProperty("failed", failed)
+            self.status.style().unpolish(self.status)
+            self.status.style().polish(self.status)
+        text = str(result or "Done")
+        self.status.setText(text.replace("\n", " · "))
+        self.status.setToolTip(text)
+        self.status.setCursorPosition(0)
+
+    def _run(self, operation):
+        try:
+            result = operation()
+            self._say(result)
+        except (RuntimeError, ValueError, OSError) as error:
+            self._say(str(error), failed=True)
+        except Exception as error:
+            traceback.print_exc()
+            self._say(f"Action failed: {error}", failed=True)
+
+    def _form(self):
+        shell = W.QWidget()
+        shell.setObjectName("hstForm")
+        body = W.QWidget()
+        body.setMaximumWidth(FORM_MAX_WIDTH)
+        form = W.QFormLayout(body)
+        form.setContentsMargins(GAP, GAP, GAP, GAP)
+        form.setSpacing(GAP)
+        form.setFieldGrowthPolicy(W.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(W.QFormLayout.RowWrapPolicy.WrapLongRows)
+        scroll = W.QScrollArea()
+        scroll.setObjectName("hstFormPage")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(W.QFrame.Shape.NoFrame)
+        layout = W.QVBoxLayout(shell)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(body, 0, Q.Qt.AlignmentFlag.AlignTop)
+        layout.addStretch()
+        scroll.setWidget(shell)
+        return scroll, form
+
+    def _section(self, form, title):
+        """Collapsible heading; it owns the form rows up to the next heading."""
+        button = W.QToolButton(text=title, checkable=True, checked=True)
+        button.setObjectName("hstSection")
+        button.setToolButtonStyle(Q.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        button.setAccessibleName(f"{title} section")
+        self.sections.append((form, form.rowCount(), button))
+        form.addRow(button)
+
+    def _apply_sections(self):
+        for form, row, button in self.sections:
+            rows = [other for owner, other, _ in self.sections if owner is form and other > row]
+            last = min(rows, default=form.rowCount())
+
+            def show(expanded, form=form, first=row + 1, last=last, button=button):
+                button.setArrowType(Q.Qt.ArrowType.DownArrow if expanded else Q.Qt.ArrowType.RightArrow)
+                for index in range(first, last):
+                    form.setRowVisible(index, expanded)
+                self.settings.setValue(f"collapsed/{button.text()}", not expanded)
+
+            button.toggled.connect(show)
+            button.setChecked(not self.settings.value(f"collapsed/{button.text()}", False, type=bool))
+            show(button.isChecked())
+
+    def _button(self, label, operation, *, primary=False, tooltip=""):
+        button = W.QPushButton(label)
+        if primary:
+            button.setObjectName("hstPrimary")
+        button.setToolTip(tooltip)
+        button.clicked.connect(lambda: self._run(operation))
+        return button
+
+    def _combo(self, values, setting=None, default=None):
+        combo = W.QComboBox()
+        combo.addItems(values)
+        if setting:
+            combo.setCurrentText(self.settings.value(setting, default or values[0]))
+            combo.currentTextChanged.connect(lambda value: self.settings.setValue(setting, value))
+        return combo
+
+    def _number(self, setting, default, minimum, maximum, decimals=2):
+        number = W.QDoubleSpinBox()
+        number.setDecimals(decimals)
+        number.setRange(minimum, maximum)
+        number.setValue(self.settings.value(setting, default, type=float))
+        number.valueChanged.connect(lambda value: self.settings.setValue(setting, value))
+        return number
+
+    def _row(self, *widgets):
+        container = W.QWidget()
+        box = W.QHBoxLayout(container)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(GAP)
+        for widget in widgets:
+            box.addWidget(widget, int(isinstance(widget, W.QLineEdit)))
+        return container
+
+    def _paths(self):
+        paths = assets.selection()
+        if not paths:
+            raise ValueError("Select at least one mesh.")
+        return paths
+
+    def _confirm(self, name, message):
+        return W.QMessageBox.question(self, name, message, defaultButton=W.QMessageBox.StandardButton.No
+                                     ) == W.QMessageBox.StandardButton.Yes
+
+    def _report(self, title, message):
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = W.QVBoxLayout(dialog)
+        output = W.QPlainTextEdit(message, readOnly=True)
+        layout.addWidget(output)
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(DOCK_WIDTH, DOCK_HEIGHT)
+        dialog.exec()
+        dialog.deleteLater()
+        return title
+
+    def _asset_action(self, name):
+        paths = self._paths()
+        if name in DESTRUCTIVE and not self._confirm(
+                name, f"{name} on {len(assets.transforms(paths))} selected transforms?"):
+            return "Canceled"
+        angle = self.settings.value("edgeAngle", 60.0, type=float)
+        if name == "By Angle":
+            angle, accepted = W.QInputDialog.getDouble(self, name, "Angle (degrees)",
+                                                        angle, 0.0, 180.0, 2)
+            if not accepted:
+                return "Canceled"
+            self.settings.setValue("edgeAngle", angle)
+        if name == "Freeze Transforms":
+            return f"Froze {geometry.freeze_transforms(paths)} transforms. Undo to revert."
+        return assets.batch(paths, name, angle)
+
+    def _smart(self):
+        paths = self._paths()
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle("Smart Unlock")
+        dialog.resize(DOCK_WIDTH, DOCK_HEIGHT)
+        layout = W.QVBoxLayout(dialog)
+        tolerance = self._number("normalTolerance", 1.0, 0.0, 180.0, 3)
+        tolerance.setSuffix("°")
+        tolerance.setAccessibleName("Normal tolerance")
+        analyze = W.QPushButton("Analyze")
+        controls = W.QHBoxLayout()
+        controls.addWidget(W.QLabel("Normal tolerance"))
+        controls.addWidget(tolerance)
+        controls.addWidget(analyze)
+        controls.addStretch()
+        layout.addLayout(controls)
+        output = W.QPlainTextEdit(readOnly=True)
+        layout.addWidget(output)
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Cancel)
+        apply = buttons.addButton("Apply and Unlock", W.QDialogButtonBox.ButtonRole.AcceptRole)
+        apply.setObjectName("hstPrimary")
+        apply.setEnabled(False)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        plans = []
+        failures = []
+        position = 0
+        timer = Q.QTimer(dialog, interval=0)
+
+        def start_analysis():
+            nonlocal position
+            plans.clear()
+            failures.clear()
+            position = 0
+            output.clear()
+            apply.setEnabled(False)
+            analyze.setEnabled(False)
+            tolerance.setEnabled(False)
+            timer.start()
+
+        def require_analysis():
+            apply.setEnabled(False)
+            output.setPlainText("Tolerance changed. Analyze again to refresh the preview.")
+
+        def scan_next():
+            nonlocal position
+            if position == len(paths):
+                timer.stop()
+                apply.setEnabled(bool(plans) and not failures)
+                analyze.setEnabled(True)
+                tolerance.setEnabled(True)
+                output.appendPlainText("\nCustom shading can change after unlock. "
+                                       "The result reports angular drift. Use Maya Undo to revert.")
+                return
+            path = paths[position]
+            position += 1
+            try:
+                plan = normals.analyze(path, tolerance.value())
+                plans.append(plan)
+                output.appendPlainText(plan.summary())
+            except (RuntimeError, ValueError) as error:
+                failures.append(path)
+                output.appendPlainText(f"{path}\n{error}")
+
+        timer.timeout.connect(scan_next)
+        analyze.clicked.connect(start_analysis)
+        tolerance.valueChanged.connect(require_analysis)
+        start_analysis()
+        acceptance = dialog.exec()
+        timer.stop()
+        dialog.deleteLater()
+        if acceptance != W.QDialog.DialogCode.Accepted:
+            return "Preview closed. Meshes unchanged."
+        report = normals.apply(plans)
+        return self._report("Smart Unlock Result", report)
+
+    def _quick_action(self, name):
+        if name == "Smart Unlock":
+            return self._button(name, self._smart, primary=True,
+                                tooltip="Preview how locked normals convert to hard and soft edges.")
+        label = "Isolate" if name == "Toggle Isolate" else name
+        return self._button(label, lambda: self._asset_action(name),
+                            tooltip="Toggle isolate selection in the active viewport." if label == "Isolate"
+                            else "Frame the selected meshes in the active viewport.")
+
+    def _asset_menu(self, parent, include_quick=True):
+        menu = W.QMenu(parent)
+        quick = (("Smart Unlock", "Frame", "Toggle Isolate"),) if include_quick else ()
+        for group in (*quick,
+            ("Harden", "Soften", "By Angle", "Show Hard Edges", "Show All Edges"),
+            ("Unlock Normals", "Lock Normals", "Select Locked", "Reverse Normals", "Weighted Normals"),
+            ("Delete History", "Freeze Transforms"),
+        ):
+            if not menu.isEmpty():
+                menu.addSeparator()
+            for label in group:
+                operation = self._smart if label == "Smart Unlock" else lambda name=label: self._asset_action(name)
+                menu.addAction(label, lambda checked=False, fn=operation: self._run(fn))
+        return menu
+
+    def _measure(self):
+        page, form = self._form()
+        self.measure_input = W.QLineEdit(placeholderText="e.g. 2 1/2")
+        self.measure_from = self._combo(UNITS, "measureFrom", "in")
+        self.measure_to = self._combo(UNITS, "measureTo", "cm")
+        self.precision = W.QSpinBox()
+        self.precision.setRange(0, 9)
+        self.precision.setValue(self.settings.value("precision", 3, type=int))
+        self.precision.valueChanged.connect(lambda value: self.settings.setValue("precision", value))
+        self.precision.setAccessibleName("Digits after decimal")
+        self.precision.setToolTip("Round the displayed and copied result. With 2 digits, 6.357 displays as 6.36.")
+        self.measure_result = self._button("–", self._copy_measure_result, tooltip="Click to copy the result.")
+        self.measure_result.setObjectName("hstResult")
+        self.measure_result.setAccessibleName("Copy measurement result")
+        self.measure_result.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Fixed)
+        self.measure_result.setEnabled(False)
+        reading = None
+
+        def render_result(error=""):
+            if reading is None:
+                self.measure_result.setText(error or "–")
+                self.measure_result.setToolTip(error or "Enter a value or measure selection.")
+                self.measure_result.setEnabled(False)
+                return ""
+            values, suffix = reading
+            result = " × ".join(self._format(value) for value in values) + suffix
+            self.measure_result.setText(result)
+            self.measure_result.setToolTip(f"Click to copy {result}")
+            self.measure_result.setEnabled(True)
+            return result
+
+        def convert(*_):
+            nonlocal reading
+            reading = None
+            value = self.measure_input.text().strip()
+            if not value:
+                render_result()
+                return
+            try:
+                cm = units.parse_length(value, self.measure_from.currentText())
+                result = units.from_centimeters(cm, self.measure_to.currentText())
+                reading = ((result,), "")
+                render_result()
+            except ValueError as error:
+                render_result(str(error))
+
+        for signal in (self.measure_input.textChanged, self.measure_from.currentTextChanged,
+                       self.measure_to.currentTextChanged):
+            signal.connect(convert)
+        self.precision.valueChanged.connect(lambda _: render_result() if reading is not None else None)
+
+        def swap():
+            old_source = self.measure_from.currentText()
+            old_value = self.measure_input.text()
+            target = self.measure_to.currentText()
+            converted = ""
+            if old_value.strip():
+                cm = units.parse_length(old_value, old_source)
+                converted = format(units.from_centimeters(cm, target), ".15g")
+            self.measure_from.setCurrentText(target)
+            self.measure_to.setCurrentText(old_source)
+            self.measure_input.setText(converted)
+
+        self._section(form, "Convert units")
+        form.addRow("From", self._row(self.measure_input, self.measure_from))
+        form.addRow("To", self._row(self.measure_to, self._button("Swap", swap)))
+        self.precision.setMaximumWidth(self.precision.sizeHint().width() + GAP * 2)
+        form.addRow("Digits after decimal", self.precision)
+        form.addRow("Result", self.measure_result)
+
+        def world_measure(kind):
+            nonlocal reading
+            unit = self.measure_to.currentText()
+            if kind == "Distance":
+                reading = ((geometry.vertex_distance(unit),), f" {unit}")
+            elif kind == "Length":
+                reading = ((geometry.edge_length(unit),), f" {unit}")
+            elif kind == "Angle":
+                reading = ((geometry.edge_angle(),), "°")
+            else:
+                reading = ((geometry.surface_area(self._paths(), unit),), f" {unit}²")
+            return render_result()
+
+        self._section(form, "Measure selection")
+        self.size_space = self._combo(SPACES, "sizeSpace")
+        self.size_space.setToolTip("World: axis-aligned size in the scene. Local: one mesh along its own axes, with scale.")
+        self.size_result = self._button("–", lambda: self._copy_measure_result(self.size_result))
+        self.size_result.setObjectName("hstResult")
+        self.size_result.setAccessibleName("Copy live size")
+        self.size_result.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Fixed)
+        self.size_result.setEnabled(False)
+        for signal in (self.size_space.currentTextChanged, self.measure_to.currentTextChanged,
+                       self.precision.valueChanged):
+            signal.connect(lambda *_: self.live_timer.start())
+        form.addRow("Size", self._row(self.size_space, self.size_result))
+        for label, buttons in (
+                ("Objects", (("Area", "Surface area of the selected faces or objects."),)),
+                ("Vertices", (("Distance", "Distance between two selected vertices."),)),
+                ("Edges", (("Length", "Length of one selected edge."),
+                           ("Angle", "Angle between two selected edges.")))):
+            form.addRow(label, self._row(*(self._button(name, lambda item=name: world_measure(item), tooltip=tip)
+                                          for name, tip in buttons)))
+        axis = self._combo(AXES, "fitAxis")
+        target = W.QLineEdit()
+        target.setMinimumWidth(0)
+        target.setAccessibleName("Target length")
+
+        def target_unit(unit):
+            target.setPlaceholderText(f"Length, {unit}")
+
+        target_unit(self.measure_to.currentText())
+        self.measure_to.currentTextChanged.connect(target_unit)
+
+        def fit():
+            unit = self.measure_to.currentText()
+            value = units.from_centimeters(units.parse_length(target.text(), unit), unit)
+            factor = geometry.fit_size(self._paths(), axis.currentText(), value, unit)
+            return f"Scaled by {self._format(factor)}. Undo to revert."
+
+        self._section(form, "Scale proportionally")
+        form.addRow("Target", self._row(axis, target, self._button(
+            "Fit", fit, tooltip="Use the To unit and scale along all axes by the same factor.")))
+        self.measure_page = page
+        return page
+
+    def _copy_measure_result(self, button=None):
+        value = (button or self.measure_result).text()
+        G.QGuiApplication.clipboard().setText(value)
+        return f"Copied {value}"
+
+    def _measuring(self):
+        return self.tabs.currentWidget() is self.measure_page and self.isVisible()
+
+    def _live_selection(self):
+        """Watch selected transforms while Measure is open so moves and scales refresh the live size."""
+        release_callbacks(self.matrix_callbacks, {})
+        if not self._measuring():
+            return
+        for path in (cmds.ls(selection=True, objectsOnly=True, long=True) or [])[:LIVE_WATCH_LIMIT]:
+            item = assets.dag(path)
+            if item.hasFn(om.MFn.kTransform) or item.hasFn(om.MFn.kShape):
+                self.matrix_callbacks.append(om.MDagMessage.addWorldMatrixModifiedCallback(
+                    item, lambda *_: self.live_timer.start()))
+        self.live_timer.start()
+
+    def _refresh_size(self):
+        if not self._measuring():
+            return
+        unit = self.measure_to.currentText()
+        try:
+            size = geometry.live_size(self.size_space.currentText(), unit)
+        except (RuntimeError, ValueError) as error:
+            self.size_result.setText("–")
+            self.size_result.setToolTip(str(error))
+            self.size_result.setEnabled(False)
+            return
+        text = " × ".join(self._format(value) for value in size) + f" {unit}"
+        self.size_result.setText(text)
+        self.size_result.setToolTip(f"Click to copy {text}")
+        self.size_result.setEnabled(True)
+
+    def _format(self, number):
+        return f"{number:.{self.precision.value()}f}"
+
+    def _model(self):
+        page, form = self._form()
+        profile = self._combo(tuple(geometry.BEVEL_PROFILES), "bevelProfile", "Soft")
+        profile.setToolTip("Preset for segments and depth.")
+        self.bevel_width = W.QDoubleSpinBox(decimals=4, minimum=0.0001, maximum=1e6)
+        self.bevel_width.setToolTip("Absolute world-space width in scene units.")
+        self.bevel_segments = W.QSpinBox(minimum=geometry.BEVEL_SEGMENT_RANGE[0], maximum=geometry.BEVEL_SEGMENT_RANGE[1])
+        self.bevel_depth = W.QDoubleSpinBox(decimals=2, singleStep=0.1, minimum=geometry.BEVEL_DEPTH_RANGE[0],
+                                            maximum=geometry.BEVEL_DEPTH_RANGE[1])
+        self.bevel_depth.setToolTip("Profile curvature: 1 convex, 0 flat, -1 concave. Needs 2+ segments.")
+        segments, depth = geometry.BEVEL_PROFILES[profile.currentText()]
+        self.bevel_segments.setValue(self.settings.value("bevelSegments", segments, type=int))
+        self.bevel_depth.setValue(self.settings.value("bevelDepth", depth, type=float))
+        self._sync_bevel_unit()
+
+        def pick_profile(name):
+            self.bevel_segments.setValue(geometry.BEVEL_PROFILES[name][0])
+            self.bevel_depth.setValue(geometry.BEVEL_PROFILES[name][1])
+
+        def adjust(*_):
+            self.settings.setValue("bevelWidthCm", geometry.centimeters(self.bevel_width.value()))
+            self.settings.setValue("bevelSegments", self.bevel_segments.value())
+            self.settings.setValue("bevelDepth", self.bevel_depth.value())
+            node = geometry.bevel_target(self.bevel_node)
+            if node:
+                self._run(lambda: f"Edited {geometry.edit_bevel(node, *self._bevel_values())}. Undo to revert.")
+
+        def bevel():
+            self.bevel_node = geometry.bevel(*self._bevel_values())
+            return f"Beveled with {self.bevel_node}. Change width, segments or depth to adjust it."
+
+        profile.currentTextChanged.connect(pick_profile)
+        for box in (self.bevel_width, self.bevel_segments, self.bevel_depth):
+            box.valueChanged.connect(adjust)
+        self.issues = W.QTableWidget(1, 3)
+        self.issues.setHorizontalHeaderLabels(("Issue", "Severity", "Count"))
+        self.issues.setAccessibleName("Topology issues")
+        self.issues.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.issues.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.issues.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
+        self.issues.verticalHeader().hide()
+        self.issues.verticalHeader().setDefaultSectionSize(ROW_HEIGHT)
+        self.issues.horizontalHeader().setSectionResizeMode(0, W.QHeaderView.ResizeMode.Stretch)
+        self.issues.setVerticalScrollBarPolicy(Q.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.issues.setHorizontalScrollBarPolicy(Q.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.issues.setToolTip("Click an issue to select its components in Maya.")
+        self.issue_components = []
+        self._show_issues(None)
+        self.issues.cellClicked.connect(lambda row, _: self._run(lambda: self._select_issue(row)))
+        axis = self._combo(AXES, "modelAxis")
+        mode = self._combo(("center", "min", "max"), "alignMode")
+        pivot = self._combo(("center", "min", "max", "origin"), "pivotMode")
+        name = W.QLineEdit(placeholderText="Base name")
+        self._section(form, "Geometry")
+        form.addRow("Bevel edges", self._row(profile, self._button(
+            "Bevel", bevel, primary=True, tooltip="Bevel the selected edges. Later edits adjust this bevel while its mesh is selected.")))
+        form.addRow("Width", self.bevel_width)
+        form.addRow("Segments", self.bevel_segments)
+        form.addRow("Depth", self.bevel_depth)
+        form.addRow("Topology", self._button("Check", lambda: self._check_topology(),
+                                             tooltip="Find non-manifold, zero-size, n-gon and open-border components."))
+        form.addRow(self.issues)
+        self._section(form, "Placement")
+        form.addRow("Axis", axis)
+        form.addRow("Align to last", self._row(mode, self._button(
+            "Align", lambda: f"Aligned {geometry.align(self._paths(), axis.currentText(), mode.currentText())}",
+            tooltip="Align to the last selected mesh.")))
+        form.addRow("Pivot", self._row(pivot, self._button(
+            "Set", lambda: f"Updated {geometry.set_pivot(self._paths(), pivot.currentText(), axis.currentText())}")))
+        form.addRow("Mirror", self._button(
+            "Duplicate", lambda: f"Created {len(geometry.mirror_duplicate(self._paths(), axis.currentText()))} copies",
+            tooltip="Create a mirrored copy across the chosen world axis."))
+        self._section(form, "Objects")
+        form.addRow("Rename", self._row(name, self._button(
+            "Rename", lambda: f"Renamed {len(geometry.rename(self._paths(), name.text()))} assets")))
+
+        def reset():
+            paths = self._paths()
+            if not self._confirm("Reset Transforms", "Reset translate, rotate and scale on selected transforms?"):
+                return "Canceled"
+            return f"Reset {geometry.reset_transforms(paths)} transforms"
+
+        form.addRow("Transforms", self._row(
+            self._button("Freeze", lambda: self._asset_action("Freeze Transforms")),
+            self._button("Reset", reset)))
+        return page
+
+    def _bevel_values(self):
+        return self.bevel_width.value(), self.bevel_segments.value(), self.bevel_depth.value()
+
+    def _sync_bevel_unit(self):
+        """Show the stored width (cm) in the current scene unit without editing a bevel."""
+        width = getattr(self, "bevel_width", None)
+        if width is None:
+            return
+        blocker = Q.QSignalBlocker(width)
+        width.setSuffix(" " + cmds.currentUnit(query=True, linear=True))
+        width.setValue(geometry.scene_units(self.settings.value("bevelWidthCm", 0.1, type=float)))
+        del blocker
+
+    def _check_topology(self):
+        paths = self._paths()
+        found = geometry.diagnose(paths)
+        self._show_issues(found)
+        errors = sum(severity == "Error" for _, severity, _ in found)
+        return f"Checked {len(paths)} meshes: {len(found)} issue kinds, {errors} errors." if found \
+            else f"Checked {len(paths)} meshes: no issues."
+
+    def _show_issues(self, found):
+        rows = [(issue, severity, f"{geometry.component_count(items):,}") for issue, severity, items in found] \
+            if found else [("Not checked" if found is None else "No issues found", "–", "–")]
+        self.issue_components = [items for _, _, items in found or ()]
+        self.issues.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                item = W.QTableWidgetItem(value)
+                if column == 1 and value in SEVERITY_COLORS:
+                    item.setForeground(G.QColor(COLORS[SEVERITY_COLORS[value]]))
+                if column == 2:
+                    item.setTextAlignment(Q.Qt.AlignmentFlag.AlignRight | Q.Qt.AlignmentFlag.AlignVCenter)
+                self.issues.setItem(row, column, item)
+        self.issues.setFixedHeight(ROW_HEIGHT * (min(len(rows), ISSUE_ROWS) + 1) + 2)
+
+    def _select_issue(self, row):
+        if row >= len(self.issue_components):
+            return "Run Check first."
+        cmds.select(self.issue_components[row], replace=True)
+        return f"Selected {self.issues.item(row, 2).text()} {self.issues.item(row, 0).text().lower()}."
+
+    def _goz_send(self):
+        picked = cmds.ls(selection=True, objectsOnly=True, long=True) or []
+        skipped = [n.rsplit("|", 1)[-1] for n in picked if not assets.shape_paths([n])]
+        message = bridge.goz_send(self._paths(), **self._goz_options())
+        return message + (". Skipped, not polygon meshes: " + ", ".join(skipped) if skipped else "")
+
+    def _goz_options(self):
+        return {key: box.isChecked() for key, box in self.goz_checks.items()}
+
+    def _bridge(self):
+        page, form = self._form()
+        if (bridge.GOZ_ROOT / "GoZBrush").is_dir():
+            bridge.goz_listen()
+        self._section(form, "GoZ")
+        form.addRow("Send", self._row(
+            self._button("Mesh", self._goz_send, primary=True,
+                         tooltip="Send selected meshes. GoZ in ZBrush updates the same objects."),
+            self._button("Faces", lambda: bridge.goz_send_piece(**self._goz_options()),
+                         tooltip="Send selected faces as a piece. It returns as a new object.")))
+        self.goz_checks = {}
+        for key, label, tip in (
+                ("merge", "Merge vertices", "Weld coincident vertices on the sent copy. Open seams split when ZBrush subdivides."),
+                ("triangulate", "Triangulate", "Triangulate the sent copy. ZBrush subdivides quads more cleanly; use for DynaMesh or decimated targets.")):
+            box = W.QCheckBox(label)
+            box.setToolTip(tip + " Changed topology returns as a full replace: hard edges must be set again.")
+            box.setChecked(self.settings.value("goz_" + key, False, type=bool))
+            box.toggled.connect(lambda value, key=key: self.settings.setValue("goz_" + key, value))
+            self.goz_checks[key] = box
+        form.addRow("Prepare", self.goz_checks["merge"])
+        form.addRow("", self.goz_checks["triangulate"])
+        form.addRow("Return", self._button("Receive", bridge.goz_receive,
+                         tooltip="Import what ZBrush returned, if the automatic update did not run."))
+        self._section(form, "FBX / OBJ exchange")
+        role = self._combo(assets.ROLES, "bridgeRole")
+        file_format = self._combo(("FBX", "OBJ"), "bridgeFormat")
+        directory = W.QLineEdit(self.settings.value("bridgeDirectory", ""))
+        directory.setPlaceholderText("Exchange folder")
+        directory.editingFinished.connect(lambda: self.settings.setValue("bridgeDirectory", directory.text()))
+
+        def browse():
+            folder = W.QFileDialog.getExistingDirectory(self, "Exchange Folder", directory.text())
+            if folder:
+                directory.setText(folder)
+                self.settings.setValue("bridgeDirectory", folder)
+            return folder or "Canceled"
+
+        def destination():
+            value = directory.text().strip()
+            if not value:
+                raise ValueError("Choose an exchange folder.")
+            self.settings.setValue("bridgeDirectory", value)
+            return value
+
+        def receive():
+            manifest, _ = W.QFileDialog.getOpenFileName(self, "Export Manifest", destination(), "JSON (*.json)")
+            if not manifest:
+                return "Canceled"
+            folder = str(Path(manifest).parent)
+            if len(json.loads(Path(manifest).read_text(encoding="utf-8")).get("assets", [])) > 1:
+                path = W.QFileDialog.getExistingDirectory(self, "Folder With Returned Meshes", folder)
+            else:
+                path, _ = W.QFileDialog.getOpenFileName(self, "Returned Mesh", folder, "Meshes (*.fbx *.obj)")
+            if not path:
+                return "Canceled"
+            result = bridge.receive(manifest, path, role.currentText())
+            return self._log("Import", result, Path(manifest).parent)
+
+        def options():
+            return file_format.currentText(), self.exchange_triangulate.isChecked()
+
+        def export():
+            paths, (kind, tri) = self._paths(), options()
+            if not self._preflight(paths, tri):
+                return "Export canceled by preflight."
+            manifest = bridge.send(paths, destination(), role.currentText(), kind, tri)
+            return self._log("Export", f"Exported {len(paths)} {role.currentText()} meshes as {kind}: {manifest}",
+                             Path(manifest).parent)
+
+        def bake():
+            paths, (kind, tri) = self._paths(), options()
+            if not self._preflight(paths, tri):
+                return "Bake export canceled by preflight."
+            return self._log("Bake", bridge.bake(paths, destination(), kind, tri), destination())
+
+        form.addRow("Folder", self._row(directory, self._button("Browse", browse)))
+        form.addRow("Asset Role", self._row(role, self._button(
+            "Assign", lambda: bridge.tag(self._paths(), role.currentText()),
+            tooltip="Assign the role to the selected meshes. Existing asset IDs stay.")))
+        self.exchange_triangulate = W.QCheckBox("Triangulate")
+        self.exchange_triangulate.setToolTip("Triangulate the exported copy so bakers and engines share one tangent basis. The scene mesh is unchanged.")
+        self.exchange_triangulate.setChecked(self.settings.value("exchangeTriangulate", False, type=bool))
+        self.exchange_triangulate.toggled.connect(lambda value: self.settings.setValue("exchangeTriangulate", value))
+        form.addRow("Format", self._row(file_format, self.exchange_triangulate))
+        form.addRow("Exchange", self._row(self._button(
+            "Export", export, tooltip="Preflight, then export world-space copies with a version manifest."),
+            self._button("Import", receive)))
+        self._section(form, "Bake and high poly")
+        form.addRow("Bake", self._button("Export Bake Set", bake,
+            tooltip="Preflight, then export HP and LP with a shared asset ID, plus CAGE when it is selected."))
+        form.addRow("High Poly", self._button("Toggle HP Visibility", lambda: bridge.toggle_hp(self._paths())))
+        self._section(form, "History")
+        self.history = W.QListWidget()
+        self.history.setAccessibleName("Bridge history")
+        self.history.setToolTip("Double-click to open the folder of an operation.")
+        self.history.setFixedHeight(ROW_HEIGHT * HISTORY_ROWS + 2)
+        self.history.itemDoubleClicked.connect(lambda item: self._run(lambda: self._open_folder(item)))
+        form.addRow(self.history)
+        self._load_history()
+        return page
+
+    def _history_path(self):
+        return Path(self.settings.fileName()).parent / HISTORY_FILE
+
+    def _history_item(self, entry):
+        item = W.QListWidgetItem(f"{entry['time'][11:16]}  {entry['operation']}  {entry['summary']}")
+        item.setToolTip(f"{entry['time']}\n{entry['summary']}\n{entry['folder']}")
+        item.setData(Q.Qt.ItemDataRole.UserRole, entry["folder"])
+        return item
+
+    def _load_history(self):
+        path = self._history_path()
+        lines = path.read_text(encoding="utf-8").splitlines()[-HISTORY_KEEP:] if path.is_file() else []
+        for line in reversed(lines):
+            self.history.addItem(self._history_item(json.loads(line)))
+
+    def _log(self, operation, summary, folder):
+        """Record a Bridge operation on disk and in the list; returns the summary for the status row."""
+        entry = {"time": datetime.now().isoformat(timespec="seconds"), "operation": operation,
+                 "summary": str(summary), "folder": str(folder)}
+        path = self._history_path()
+        lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+        path.write_text("\n".join([*lines[-(HISTORY_KEEP - 1):], json.dumps(entry)]) + "\n", encoding="utf-8")
+        self.history.insertItem(0, self._history_item(entry))
+        return summary
+
+    def _open_folder(self, item):
+        folder = item.data(Q.Qt.ItemDataRole.UserRole)
+        if not Path(folder).is_dir():
+            raise OSError(f"Folder no longer exists: {folder}")
+        os.startfile(folder)
+        return f"Opened {folder}"
+
+    def _preflight(self, paths, triangulate):
+        """Errors block with a report; warnings ask once. Clean selections pass without a dialog."""
+        found = bridge.preflight(paths, triangulate)
+        if not found:
+            return True
+        lines = [f"{severity}: {message}: " + ", ".join(path.rsplit("|", 1)[-1] for path in items)
+                 for severity, message, items in found]
+        if any(severity == "Error" for severity, _, _ in found):
+            self._report("Preflight", "Export blocked. Fix these errors and export again.\n\n" + "\n".join(lines))
+            return False
+        return self._confirm("Preflight", "\n".join(lines) + "\n\nExport anyway?")

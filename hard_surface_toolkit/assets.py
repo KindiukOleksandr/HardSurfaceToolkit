@@ -1,0 +1,236 @@
+"""Mesh identity, incremental statistics and batch viewport actions."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import re
+from uuid import uuid4
+
+from maya import cmds
+from maya.api import OpenMaya as om
+
+
+ROLES = ("SRC", "HP", "LP", "CAGE")
+ROLE_ATTR = "hstRole"
+ANGLE_AREA_WEIGHTED = 3
+
+
+def dag(path):
+    return om.MSelectionList().add(path).getDagPath(0)
+
+
+def shape_paths(nodes=None):
+    if nodes is None:
+        return cmds.ls(type="mesh", dag=True, allPaths=True, long=True,
+                       noIntermediate=True) or []
+    result = {}
+    for node in nodes:
+        node = node.split(".", 1)[0]
+        if cmds.nodeType(node) == "mesh":
+            if not cmds.getAttr(node + ".intermediateObject"):
+                result.setdefault(node, None)
+        else:
+            result.update(dict.fromkeys(cmds.listRelatives(
+                node, shapes=True, fullPath=True, noIntermediate=True, type="mesh") or []))
+            result.update(dict.fromkeys(cmds.listRelatives(
+                node, allDescendents=True, fullPath=True, noIntermediate=True, type="mesh") or []))
+    return [path for path in result if not cmds.getAttr(path + ".intermediateObject")]
+
+
+def selection():
+    return shape_paths(cmds.ls(selection=True, objectsOnly=True, long=True) or [])
+
+
+def transforms(paths):
+    return list(dict.fromkeys(path.rsplit("|", 1)[0] for path in paths))
+
+
+def role(path):
+    parent = path.rsplit("|", 1)[0]
+    attr = path + "." + ROLE_ATTR
+    if cmds.objExists(attr):
+        tag = cmds.getAttr(attr)
+        if tag in ROLES:
+            return tag
+    name = parent.rsplit("|", 1)[-1].split(":")[-1]
+    match = re.search(r"(?:^|[_-])(src|hp|lp|cage)(?:\d+)?$", name, re.IGNORECASE)
+    return match[1].upper() if match else "SRC"
+
+
+COMPONENT_LABELS = ((om.MFn.kMeshVertComponent, "vertices"), (om.MFn.kMeshEdgeComponent, "edges"),
+                    (om.MFn.kMeshPolygonComponent, "faces"), (om.MFn.kMeshMapComponent, "UVs"))
+FLAG_LABELS = (("referenced", "referenced"), ("instanced", "instanced"),
+               ("history", "with history"), ("transform", "not frozen"))
+MATRIX_TOLERANCE = 1e-9
+IDENTITY = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+
+
+def selection_context():
+    """Selected objects and component counts by kind, read from the API without flattening."""
+    counts = dict.fromkeys((label for _, label in COMPONENT_LABELS), 0)
+    objects = 0
+    items = om.MItSelectionList(om.MGlobal.getActiveSelectionList())
+    while not items.isDone():
+        if items.itemType() == om.MItSelectionList.kDagSelectionItem:
+            _, component = items.getComponent()
+            if component.isNull():
+                objects += 1
+            else:
+                for kind, label in COMPONENT_LABELS:
+                    if component.hasFn(kind):
+                        counts[label] += om.MFnSingleIndexedComponent(component).elementCount
+        items.next()
+    return objects, counts
+
+
+def flags(paths):
+    """Export-readiness flags per selected mesh: {flag: [paths]}."""
+    found = {key: [] for key, _ in FLAG_LABELS}
+    for path in paths:
+        parent = path.rsplit("|", 1)[0]
+        if cmds.referenceQuery(path, isNodeReferenced=True):
+            found["referenced"].append(path)
+        if dag(path).isInstanced():
+            found["instanced"].append(path)
+        if cmds.listHistory(path, pruneDagObjects=True):
+            found["history"].append(path)
+        matrix = cmds.xform(parent, query=True, matrix=True, objectSpace=True)
+        if any(abs(value - expected) > MATRIX_TOLERANCE for value, expected in zip(matrix, IDENTITY)):
+            found["transform"].append(path)
+    return found
+
+
+@dataclass
+class Asset:
+    path: str
+    name: str
+    role: str
+    basic: tuple = field(default_factory=lambda: (None,) * 4)
+    detail: tuple = field(default_factory=lambda: (None,) * 4)
+
+    @property
+    def cells(self):
+        return (self.name, self.role, *self.basic, *self.detail)
+
+
+def basic(path):
+    mesh = om.MFnMesh(dag(path))
+    return mesh.numVertices, mesh.numEdges, mesh.numPolygons, cmds.polyEvaluate(path, triangle=True)
+
+
+def details(path):
+    mesh = om.MFnMesh(dag(path))
+    shell_count = mesh.getUvShellsIds(mesh.currentUVSetName())[0] if mesh.numUVs() else 0
+    soft = sum(mesh.isEdgeSmooth(edge) for edge in range(mesh.numEdges))
+    _, ids = mesh.getNormalIds()
+    locked = {index for index in set(ids) if mesh.isNormalLocked(index)}
+    return shell_count, mesh.numEdges - soft, soft, sum(index in locked for index in ids)
+
+
+def locked_vertices(path):
+    mesh = om.MFnMesh(dag(path))
+    _, ids = mesh.getNormalIds()
+    _, verts = mesh.getVertices()
+    locked = {index for index in set(ids) if mesh.isNormalLocked(index)}
+    return {vertex for vertex, normal in zip(verts, ids) if normal in locked}
+
+
+def components(path, kind, indices):
+    """Compress runs into Maya range syntax."""
+    result = []
+    first = last = None
+    for index in sorted(set(indices)):
+        if last is not None and index != last + 1:
+            result.append(f"{path}.{kind}[{first}:{last}]" if first != last
+                          else f"{path}.{kind}[{first}]")
+            first = None
+        if first is None:
+            first = index
+        last = index
+    if first is not None:
+        result.append(f"{path}.{kind}[{first}:{last}]" if first != last
+                      else f"{path}.{kind}[{first}]")
+    return result
+
+
+@contextmanager
+def undo(label):
+    """One Maya Undo step; on error the partial edit is undone before re-raising."""
+    if not cmds.undoInfo(query=True, state=True):
+        raise RuntimeError("Enable Maya Undo before editing meshes.")
+    chunk = f"Hard-Surface Toolkit: {label} [{uuid4().hex[:8]}]"
+    cmds.undoInfo(openChunk=True, chunkName=chunk)
+    try:
+        yield
+    except Exception:
+        cmds.undoInfo(closeChunk=True)
+        if cmds.undoInfo(query=True, undoName=True) == chunk:
+            cmds.undo()
+        raise
+    cmds.undoInfo(closeChunk=True)
+
+
+def ensure_local(nodes, action):
+    referenced = [node for node in nodes if cmds.referenceQuery(node, isNodeReferenced=True)]
+    if referenced:
+        names = ", ".join(node.rsplit("|", 1)[-1] for node in referenced[:3])
+        more = f" and {len(referenced) - 3} more" if len(referenced) > 3 else ""
+        raise ValueError(f"{action} cannot edit referenced nodes: {names}{more}. Import the reference first.")
+
+
+def viewport():
+    focused = cmds.getPanel(withFocus=True)
+    if focused and cmds.getPanel(typeOf=focused) == "modelPanel":
+        return focused
+    panels = cmds.getPanel(visiblePanels=True) or []
+    for panel in panels:
+        if cmds.getPanel(typeOf=panel) == "modelPanel":
+            return panel
+    raise RuntimeError("Open a model viewport first.")
+
+
+def batch(paths, action, angle=60.0):
+    if not paths:
+        raise ValueError("Select at least one mesh.")
+    parents = transforms(paths)
+    if action == "Frame":
+        camera = cmds.modelPanel(viewport(), query=True, camera=True)
+        cmds.viewFit(camera, *parents, animate=False)
+    elif action == "Toggle Isolate":
+        panel = viewport()
+        state = cmds.isolateSelect(panel, query=True, state=True)
+        cmds.isolateSelect(panel, state=not state)
+        if not state:
+            cmds.isolateSelect(panel, loadSelected=True)
+    elif action == "Select Locked":
+        selected = [component for path in paths
+                    for component in components(path, "vtx", locked_vertices(path))]
+        cmds.select(selected, replace=True) if selected else cmds.select(clear=True)
+        return f"{len(cmds.ls(selected, flatten=True) or [])} vertices with locked corners"
+    else:
+        with undo(action):
+            if action in {"Harden", "Soften", "By Angle"}:
+                smoothing = {"Harden": 0.0, "Soften": 180.0, "By Angle": angle}
+                cmds.polySoftEdge(paths, angle=smoothing[action], constructionHistory=False)
+            elif action in {"Unlock Normals", "Lock Normals"}:
+                flag = "unFreezeNormal" if action == "Unlock Normals" else "freezeNormal"
+                for path in paths:
+                    cmds.polyNormalPerVertex(path, **{flag: True})
+            elif action == "Reverse Normals":
+                cmds.polyNormal(paths, normalMode=0, userNormalMode=True, constructionHistory=False)
+            elif action == "Show Hard Edges":
+                cmds.polyOptions(paths, hardEdge=True)
+            elif action == "Show All Edges":
+                cmds.polyOptions(paths, allEdges=True)
+            elif action == "Weighted Normals":
+                for path in paths:
+                    attribute = path + ".vertexNormalMethod"
+                    if not cmds.objExists(attribute) or not cmds.getAttr(attribute, settable=True):
+                        raise ValueError(f"Weighted normals are unavailable on {path}.")
+                for path in paths:
+                    cmds.setAttr(path + ".vertexNormalMethod", ANGLE_AREA_WEIGHTED)
+            elif action == "Delete History":
+                ensure_local(paths, action)
+                cmds.delete(parents, constructionHistory=True)
+            else:
+                raise ValueError(f"Unknown action: {action}")
+    return f"{action} · {len(paths)} meshes"

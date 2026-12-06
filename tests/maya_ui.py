@@ -1,0 +1,235 @@
+"""Deterministic Qt / Maya asset panel smoke test. Run in mayapy."""
+
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+import maya.standalone
+from PySide6 import QtCore, QtWidgets, QtTest
+
+APP = QtWidgets.QApplication([])
+maya.standalone.initialize(name="python")
+from maya import cmds
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hard_surface_toolkit import assets, bridge
+from hard_surface_toolkit.theme import BODY_PX, COLORS, SECONDARY_PX
+from hard_surface_toolkit.ui import Toolkit
+
+
+def contrast(foreground, background):
+    def luminance(hex_color):
+        channels = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return sum(value * weight for value, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+    light, dark = sorted((luminance(foreground), luminance(background)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+def run():
+    app = APP
+    for foreground, background in (("text", "selected"), ("muted", "canvas"),
+                                   ("text", "stripe"), ("primary_text", "primary"),
+                                   ("warning", "surface"), ("error", "surface")):
+        assert contrast(COLORS[foreground], COLORS[background]) >= 7.0, (foreground, background)
+    with TemporaryDirectory() as folder:
+        settings = QtCore.QSettings(str(Path(folder) / "ui.ini"), QtCore.QSettings.Format.IniFormat)
+        cube = cmds.polyCube(name="box_LP")[0]
+        sphere = cmds.polySphere(name="sculpt_HP")[0]
+        widget = Toolkit(settings=settings)
+        widget.show()
+        page = widget.assets
+        try:
+            for _ in range(4):
+                app.processEvents()
+                page._tick()
+            assert page.model.rowCount() == 2
+            assert {row.role for row in page.model.rows} == {"LP", "HP"}
+            box, sculpt = [row.path for row in page.model.rows]
+            assert page.model.rows[0].basic == (8, 12, 6, 12)
+            assert page.model.rows[0].detail == (None,) * 4
+            widget.resize(360, 480)
+            app.processEvents()
+            assert page.table.horizontalScrollBar().maximum() == 0
+            page.detail_check.setChecked(True)
+            page._tick()
+            assert page.model.rows[0].detail == (1, 12, 0, 0), page.model.rows[0].detail
+            assert not page.table.isColumnHidden(9)
+            assert "Locked corners:" in page.totals["Scene"].toolTip()
+            cmds.select(cube + ".vtx[0]", replace=True)
+            page._tick()
+            assert page.selected() == [box]
+            assert ".vtx[" in cmds.ls(selection=True)[0]
+            page.table.selectRow(1)
+            assert assets.selection() == [sculpt]
+            page.search.setText("box")
+            page._tick()
+            assert assets.selection() == [sculpt]
+            assert page.proxy.rowCount() == 1
+            page.search.setText("unknown")
+            page._tick()
+            assert page.empty.isVisible() and page.empty.text() == "No matching assets"
+            page.search.clear()
+            page._tick()
+            assert page.selected() == [sculpt]
+            bridge.tag([box], "SRC")
+            page._tick()
+            assert page.model.rows[0].role == "SRC"
+            assets.batch([box], "Lock Normals")
+            page._tick()
+            assert page.model.rows[0].detail[3] == 24, page.model.rows[0].detail
+            cmds.undo()
+            page._tick()
+            assert page.model.rows[0].detail[3] == 0
+            assets.batch([box], "Soften")
+            page._tick()
+            assert page.model.rows[0].detail[1:3] == (0, 12)
+            assets.batch([box], "Weighted Normals")
+            assert cmds.getAttr(box + ".vertexNormalMethod") == assets.ANGLE_AREA_WEIGHTED
+            cmds.undo()
+            cmds.rename(sphere, "renamed_HP")
+            page._tick()
+            assert page.model.rows[1].name == "renamed_HP"
+            cmds.polyPlane(name="sheet")
+            page._tick()
+            assert page.model.rowCount() == 3
+            cmds.delete("sheet")
+            page._tick()
+            assert page.model.rowCount() == 2
+            cmds.select(clear=True)
+            page._tick()
+            assert all(not button.isEnabled() for button in page.quick_actions)
+            cmds.select(cube)
+            page._tick()
+            assert all(button.isEnabled() for button in page.quick_actions)
+            assert page.quick_actions[0].text() == "Smart Unlock"
+            assert widget.context.text() == "1 objects  ·  cm", widget.context.text()
+            assert page.totals["Details"].text().startswith("SRC 1  ·  1 with history"), page.totals["Details"].text()
+            cmds.select(cube + ".e[0:2]")
+            widget.tabs.setCurrentIndex(2)
+            page._tick()
+            assert widget.context.text() == "3 edges  ·  cm", "context must update on other tabs"
+            widget.tabs.setCurrentIndex(0)
+            cmds.select(cube)
+            page._tick()
+            assert page.quick_actions[0].font().pixelSize() >= BODY_PX
+            assert page.totals["Scene"].font().pixelSize() >= SECONDARY_PX
+
+            for width, height in [(360, 480), *((w, h) for w in (1000, 1280, 1920, 2560)
+                                                       for h in (720, 1080))]:
+                widget.resize(width, height)
+                for tab in range(widget.tabs.count()):
+                    widget.tabs.setCurrentIndex(tab)
+                    app.processEvents()
+                    content = widget.tabs.currentWidget()
+                    assert content.height() > 150
+                    assert content.width() <= widget.width()
+                    if tab == 0:
+                        rects = [QtCore.QRect(button.mapTo(content, QtCore.QPoint()), button.size())
+                                 for button in page.quick_actions]
+                        assert all(content.rect().contains(rect) for rect in rects), (width, rects)
+                        assert all(not a.intersects(b) for i, a in enumerate(rects) for b in rects[i + 1:])
+                    else:
+                        assert content.horizontalScrollBar().maximum() == 0, (
+                            width, height, tab, content.horizontalScrollBar().maximum(),
+                            content.widget().minimumSizeHint().width())
+            widget.tabs.setCurrentIndex(1)
+            app.processEvents()
+            widget.measure_input.setText("2 1/2")
+            assert widget.measure_result.text() == "6.350"
+            QtTest.QTest.mouseClick(widget.measure_result, QtCore.Qt.MouseButton.LeftButton)
+            assert app.clipboard().text() == "6.350"
+            assert widget.status.text() == "Copied 6.350"
+            assert widget.precision.accessibleName() == "Digits after decimal"
+            widget.precision.setValue(2)
+            assert widget.measure_result.text() == "6.35"
+            QtTest.QTest.mouseClick(widget.measure_result, QtCore.Qt.MouseButton.LeftButton)
+            assert app.clipboard().text() == "6.35"
+            widget.measure_input.setText("not a measurement")
+            assert not widget.measure_result.isEnabled()
+            QtTest.QTest.mouseClick(widget.measure_result, QtCore.Qt.MouseButton.LeftButton)
+            assert app.clipboard().text() == "6.35"
+            cmds.select(cube)
+            widget.tabs.setCurrentIndex(1)
+            page._tick()
+            widget._refresh_size()
+            assert widget.size_result.text() == "1.00 × 1.00 × 1.00 cm", widget.size_result.text()
+            widget.precision.setValue(1)
+            cmds.scale(2, 1, 1, cube)
+            assert widget.live_timer.isActive(), "transform edit must schedule a live size refresh"
+            widget._refresh_size()
+            assert widget.size_result.text() == "2.0 × 1.0 × 1.0 cm", widget.size_result.text()
+            QtTest.QTest.mouseClick(widget.size_result, QtCore.Qt.MouseButton.LeftButton)
+            assert app.clipboard().text() == widget.size_result.text()
+            cmds.select(clear=True)
+            page._tick()
+            widget._refresh_size()
+            assert not widget.size_result.isEnabled()
+            widget.tabs.setCurrentIndex(2)
+            assert not widget.matrix_callbacks, "live size callbacks must stop outside Measure"
+            cmds.select(cube + ".e[0:1]")
+            widget.bevel_width.setValue(0.05)
+            faces = cmds.polyEvaluate(cube, face=True)
+            widget._run(lambda: next(b for b in widget.tabs.currentWidget().findChildren(QtWidgets.QPushButton)
+                                     if b.text() == "Bevel").click())
+            assert widget.bevel_node and cmds.polyEvaluate(cube, face=True) > faces, widget.status.text()
+            cmds.select(cube)
+            widget.bevel_segments.setValue(widget.bevel_segments.value() + 1)
+            assert cmds.getAttr(widget.bevel_node + ".segments") == widget.bevel_segments.value(), widget.status.text()
+            cmds.select("renamed_HP")
+            widget._run(widget._check_topology)
+            assert widget.issues.item(0, 0).text() == "No issues found", widget.status.text()
+            cmds.delete(cube + ".f[0]")
+            cmds.select(cube)
+            widget._run(widget._check_topology)
+            assert widget.issues.item(widget.issues.rowCount() - 1, 0).text() == "Open borders"
+            widget.issues.cellClicked.emit(widget.issues.rowCount() - 1, 0)
+            assert ".e[" in cmds.ls(selection=True)[0] and widget.status.text().startswith("Selected"), widget.status.text()
+            form, row, section = widget.sections[0]
+            section.click()
+            assert not section.isChecked() and not form.isRowVisible(row + 1)
+            assert form.isRowVisible(widget.sections[1][1])
+            settings.sync()
+            assert settings.value("collapsed/" + section.text(), type=bool)
+            reopened = Toolkit(settings=settings, watch=False)
+            assert not reopened.sections[0][2].isChecked() and not reopened.sections[0][0].isRowVisible(row + 1)
+            reopened.deleteLater()
+            section.click()
+            assert form.isRowVisible(row + 1)
+            widget.tabs.setCurrentIndex(3)
+            bridge_page = widget.tabs.currentWidget()
+            folder_field = next(f for f in bridge_page.findChildren(QtWidgets.QLineEdit)
+                                if f.placeholderText() == "Exchange folder")
+            folder_field.setText(str(Path(folder) / "exchange"))
+            click = lambda label: next(b for b in bridge_page.findChildren(QtWidgets.QPushButton) if b.text() == label).click()
+            crate = cmds.polyCube(name="crate_LP")[0]
+            next(c for c in bridge_page.findChildren(QtWidgets.QComboBox)
+                 if [c.itemText(i) for i in range(c.count())] == list(assets.ROLES)).setCurrentText("LP")
+            cmds.select(crate)
+            click("Export")
+            assert not widget.status.property("failed") and widget.history.count() == 1, widget.status.text()
+            assert widget.history.item(0).text().split("  ")[1] == "Export"
+            reports = []
+            widget._report = lambda title, message: reports.append(message)
+            cmds.polyMapDel(crate + ".map[*]")
+            cmds.select(crate)
+            click("Export")
+            assert reports and "LP or CAGE without UVs" in reports[0] and widget.history.count() == 1, widget.status.text()
+            settings.sync()
+            again = Toolkit(settings=settings, watch=False)
+            assert again.history.count() == 1 and again.history.item(0).data(QtCore.Qt.ItemDataRole.UserRole)
+            again.deleteLater()
+            settings.sync()
+            assert settings.value("details", type=bool)
+            print("HST_UI_PASS: 9 sizes; contrast, Assets sync, Measure, Model, Bridge export, preflight block, history")
+        finally:
+            page.shutdown()
+            widget.close()
+            app.processEvents()
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    finally:
+        maya.standalone.uninitialize()

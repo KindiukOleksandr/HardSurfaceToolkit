@@ -1,0 +1,244 @@
+"""Run with Maya 2026 mayapy and isolated MAYA_APP_DIR."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+import maya.standalone
+maya.standalone.initialize(name="python")
+from maya import cmds, mel
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hard_surface_toolkit import bridge
+
+
+def run():
+    cmds.file(new=True, force=True)
+    cube = cmds.polyCube(name="Source", width=2, height=4, depth=6)[0]
+    cmds.xform(cube, translation=(7, 8, 9), rotation=(12, 23, 34), scale=(2, 3, .5))
+    shape = cmds.listRelatives(cube, shapes=True, fullPath=True)[0]
+    bounds = cmds.exactWorldBoundingBox(shape)
+    matrix = cmds.xform(cube, query=True, worldSpace=True, matrix=True)
+    history = cmds.listHistory(shape)
+    with tempfile.TemporaryDirectory(prefix="hst_bridge_") as directory:
+        manifest_path = bridge.send([shape], directory, "SRC", "OBJ")
+        manifest = json.loads(Path(manifest_path).read_text())
+        asset = manifest["assets"][0]
+        assert manifest["schema"] == 1 and asset["measurement"]["world_matrix"] == matrix
+        assert cmds.exactWorldBoundingBox(shape) == bounds
+        assert cmds.listHistory(shape) == history
+        assert cmds.ls(selection=True) == [cube]
+        second = json.loads(Path(bridge.send([shape], directory, "SRC", "OBJ")).read_text())
+        assert second["assets"][0]["id"] == asset["id"] and second["version"] != manifest["version"]
+        geometry = str(Path(manifest_path).parent / asset["file"])
+        report = bridge.receive(manifest_path, geometry, "HP")
+        receipts = list(Path(manifest_path).parent.glob("receive_*.json"))
+        receipt = json.loads(receipts[0].read_text())
+        assert max(abs(a-b) for a,b in zip(bounds, receipt["measurement"]["bounds"])) < .001
+        assert Path(receipt["native_reference"]).is_file()
+        hp = [s for s in cmds.ls(type="mesh", long=True) if bridge._get(s, bridge.ROLE_ATTR) == "HP"][0]
+        assert cmds.referenceQuery(hp, isNodeReferenced=True)
+        assert bridge._get(hp, bridge.ID_ATTR) == asset["id"]
+        bridge.toggle_hp([hp])
+        assert not cmds.getAttr(cmds.listRelatives(hp, parent=True)[0] + ".visibility")
+        bridge.toggle_hp([hp])
+        bridge.tag([shape], "LP")
+        assert "1 bake pair" in bridge.bake([hp, shape], directory, "OBJ")
+        cage = cmds.listRelatives(cmds.duplicate(cube, name="Source_cage")[0], shapes=True, fullPath=True)[0]
+        bridge.tag([cage], "CAGE")
+        assert bridge._get(cage, bridge.ID_ATTR) == bridge._get(shape, bridge.ID_ATTR)
+        assert bridge.bake([hp, shape, cage], directory, "OBJ").count("manifest.json") == 3
+        cmds.delete(cmds.listRelatives(cage, parent=True, fullPath=True))
+        # Unit conversion is applied to imported OBJ only; scene units remain unchanged.
+        cmds.currentUnit(linear="m")
+        bridge.receive(manifest_path, geometry, "SRC")
+        latest = max(Path(manifest_path).parent.glob("receive_*.json"), key=lambda p: p.stat().st_mtime_ns)
+        converted = json.loads(latest.read_text())["measurement"]["bounds"]
+        assert max(abs(a / 100. - b) for a, b in zip(bounds, converted)) < .0001
+        assert cmds.currentUnit(query=True, linear=True) == "m"
+        meters_manifest = bridge.send([shape], directory, "LP", "OBJ")
+        meters_data = json.loads(Path(meters_manifest).read_text())
+        cmds.currentUnit(linear="cm")
+        bridge.receive(meters_manifest, str(Path(meters_manifest).parent / meters_data["assets"][0]["file"]), "LP")
+        meters_receipt = json.loads(next(Path(meters_manifest).parent.glob("receive_*.json")).read_text())
+        assert max(abs(a-b) for a,b in zip(bounds, meters_receipt["measurement"]["bounds"])) < .001
+        try:
+            bridge.bake([shape], directory, "OBJ")
+            raise AssertionError("Unpaired bake accepted")
+        except ValueError:
+            pass
+        # FBX path must also roundtrip under clean Maya export settings.
+        fbx = bridge.send([shape], directory, "LP", "FBX")
+        fbx_data = json.loads(Path(fbx).read_text())
+        bridge.receive(fbx, str(Path(fbx).parent / fbx_data["assets"][0]["file"]), "LP")
+        fbx_receipt = json.loads(next(Path(fbx).parent.glob("receive_*.json")).read_text())
+        assert max(abs(a-b) for a,b in zip(bounds, fbx_receipt["measurement"]["bounds"])) < .001
+        assert cmds.xform(cube, query=True, worldSpace=True, matrix=True) == matrix
+        assert cmds.listHistory(shape) == history
+        # FBX uses fixed settings and restores the user's; triangulation acts on the exported copy only.
+        mel.eval("FBXExportSmoothMesh -v true")
+        faces = cmds.polyEvaluate(shape, face=True)
+        tri = bridge.send([shape], directory, "LP", "FBX", triangulate=True)
+        assert json.loads(Path(tri).read_text())["triangulated"] is True
+        assert cmds.polyEvaluate(shape, face=True) == faces and cmds.listHistory(shape) == history
+        assert mel.eval("FBXExportSmoothMesh -q") in (1, True), "user FBX settings not restored"
+        before = set(cmds.ls(type="mesh", long=True))
+        bridge.receive(tri, str(Path(tri).parent / json.loads(Path(tri).read_text())["assets"][0]["file"]), "LP")
+        imported = set(cmds.ls(type="mesh", long=True)) - before
+        assert imported and all(cmds.polyEvaluate(m, face=True) == cmds.polyEvaluate(m, triangle=True) for m in imported)
+        cmds.delete([cmds.listRelatives(m, parent=True, fullPath=True)[0] for m in imported])
+        # Preflight: missing UVs block LP, CAGE must match LP topology, n-gons warn unless triangulated.
+        assert bridge.preflight([shape]) == []
+        cmds.polyMapDel(shape + ".map[*]")
+        assert [item[:2] for item in bridge.preflight([shape])] == [("Error", "LP or CAGE without UVs")]
+        cmds.undo()
+        cage = cmds.listRelatives(cmds.duplicate(cube, name="Cage")[0], shapes=True, fullPath=True)[0]
+        bridge.tag([cage], "CAGE")
+        cmds.polySmooth(cage, divisions=1, constructionHistory=False)
+        assert ("Error", "CAGE topology differs from its LP") in [item[:2] for item in bridge.preflight([shape, cage])]
+        cmds.delete(cmds.listRelatives(cage, parent=True, fullPath=True))
+        cmds.select(shape)
+        cmds.polyAppendVertex(append=[(9, 9, 9), (10, 9, 9), (10, 10, 9), (9.5, 10.5, 9), (9, 10, 9)])
+        ngon = bridge.preflight([shape])
+        assert [item[0] for item in ngon] == ["Warning"] and ngon[0][1].startswith("N-gons"), ngon
+        assert bridge.preflight([shape], triangulate=True) == []
+        cmds.undo()
+        print("HST_BRIDGE_PASS: stable IDs, immutable manifests, source preservation, OBJ/FBX world bounds, units, HP reference, toggle, bake pair + CAGE, fixed FBX settings, triangulated copy, preflight")
+    cmds.file(new=True, force=True)
+
+
+def _returned(root, *names):
+    """Simulate ZBrush rewriting the files: newer mtime, listed in GoZ_ObjectList.txt."""
+    paths = [root / "Project" / n for n in names]
+    for path in paths:
+        stamp = path.with_suffix(".GoZ").stat().st_mtime + 2
+        os.utime(path.with_suffix(".GoZ"), (stamp, stamp))
+    (root / "GoZBrush" / "GoZ_ObjectList.txt").write_text("".join(p.as_posix() + "\n" for p in paths))
+
+
+def _hard_edges(shape):
+    cmds.select(shape + ".e[*]")
+    cmds.polySelectConstraint(mode=2, type=0x8000, smoothness=1)
+    count = len(cmds.ls(selection=True, flatten=True))
+    cmds.polySelectConstraint(mode=0, smoothness=0)
+    cmds.select(clear=True)
+    return count
+
+
+def run_goz():
+    """GoZ transport without ZBrush: a returned .GoZ is simulated by re-exporting through gozMaya."""
+    cmds.file(new=True, force=True)
+    with tempfile.TemporaryDirectory(prefix="hst_goz_") as directory:
+        root = Path(directory)
+        (root / "GoZBrush").mkdir()
+        (root / "GoZBrush" / "GoZBrushFromApp.exe").write_bytes(b"")
+        (root / "GoZBrush" / "GoZ_ProjectPath.txt").write_text(str(root / "Project"))
+        (root / "GoZBrush" / "GoZ_Config.txt").write_text('PATH = "x"\nIMPORT_AS_SUBTOOL\t=\tFALSE\n')
+        bridge.GOZ_ROOT = root
+        for unit in ("cm", "mm"):
+            cmds.file(new=True, force=True)
+            cmds.currentUnit(linear=unit)
+            cube = cmds.polyCube(name="Body", width=2, height=4, depth=6)[0]
+            cmds.xform(cube, translation=(7, 8, 9), rotation=(12, 23, 34), scale=(2, 3, .5))
+            cmds.xform(cube, pivots=(1, 1, 1), objectSpace=True)
+            shape = cmds.listRelatives(cube, shapes=True, fullPath=True)[0]
+            bounds, matrix = cmds.exactWorldBoundingBox(shape), cmds.xform(cube, query=True, worldSpace=True, matrix=True)
+            pivot = cmds.xform(cube, query=True, rotatePivot=True, objectSpace=True)
+            red = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="redSG")
+            cmds.sets(cube + ".f[0:2]", forceElement=red)
+            assert "hst_Body" in bridge.goz_send([shape], launch=False)
+            listing = root / "GoZBrush" / "GoZ_ObjectList.txt"
+            assert "IMPORT_AS_SUBTOOL	=	TRUE" in (root / "GoZBrush" / "GoZ_Config.txt").read_text()
+            assert listing.read_text().strip().endswith("Project/hst_Body") and (root / "Project" / "hst_Body.GoZ").is_file()
+            ztn = root / "Project" / "hst_Body.ztn"
+            assert ztn.read_bytes() == b""
+            ztn.write_text("tool"); (root / "Project" / "hst_Body.ztl").write_text("old")
+            bridge.goz_send([shape], launch=False)
+            assert ztn.read_text() == "tool", "same asset must keep its ZBrush tool"
+            bridge._goz_map(root / "Project", {"hst_Body": {"kind": "mesh", "source": "", "id": "other"}})
+            bridge.goz_send([shape], launch=False)
+            assert ztn.read_bytes() == b"" and not (root / "Project" / "hst_Body.ztl").exists(), "stale tool reused"
+            assert cmds.listHistory(shape) and cmds.xform(cube, query=True, worldSpace=True, matrix=True) == matrix
+            try:
+                bridge.goz_receive()
+                raise AssertionError("Receive before ZBrush returned re-imported our own snapshot")
+            except ValueError:
+                pass
+            # Same topology: positions only; hard edges and per-face materials survive.
+            hard = _hard_edges(shape)
+            _returned(root, "hst_Body")
+            assert "updated Body" in bridge.goz_receive()
+            assert _hard_edges(shape) == hard == 12, hard
+            assert sorted(set(cmds.listConnections(shape, type="shadingEngine"))) == ["initialShadingGroup", "redSG"], cmds.listConnections(shape, type="shadingEngine")
+            assert cmds.ls("Body*", type="transform") == ["Body"] and cmds.xform(cube, query=True, worldSpace=True, matrix=True) == matrix
+            assert cmds.xform(cube, query=True, rotatePivot=True, objectSpace=True) == pivot
+            assert max(abs(a - b) for a, b in zip(bounds, cmds.exactWorldBoundingBox(shape))) < .001, unit
+            # Sculpted result with new topology replaces geometry in place.
+            sculpt = cmds.polySphere(name="hst_Body", radius=1, subdivisionsX=12, subdivisionsY=8)[0]
+            cmds.move(7, 8, 9, sculpt)
+            cmds.select(sculpt)
+            mel.eval('gozMaya -o "{}"'.format((root / "Project" / "hst_Body").as_posix()))
+            cmds.delete(sculpt)
+            _returned(root, "hst_Body")
+            assert "replaced (new topology) Body" in bridge.goz_receive()
+            assert cmds.polyEvaluate(shape, vertex=True) == 12 * 7 + 2
+            center = [(a + b) / 2 for a, b in zip(cmds.exactWorldBoundingBox(shape)[:3], cmds.exactWorldBoundingBox(shape)[3:])]
+            assert max(abs(c - t) for c, t in zip(center, (7, 8, 9))) < .01, (unit, center)
+            cmds.undo()
+            assert cmds.polyEvaluate(shape, vertex=True) == 8 and cmds.ls(assemblies=True)[4:] == ["Body"], cmds.ls(assemblies=True)
+            cmds.redo()
+            assert cmds.polyEvaluate(shape, vertex=True) == 86
+            cmds.undo()
+            # Face piece returns as a new object; the source is untouched.
+            cmds.select(cube + ".f[0:1]")
+            bridge.goz_send_piece(launch=False)
+            _returned(root, "hst_Body_piece")
+            got = bridge.goz_receive()
+            assert "new Body_piece" in got, (got, cmds.ls(assemblies=True))
+            assert cmds.polyEvaluate("Body_piece", face=True) == 2 and cmds.polyEvaluate(shape, face=True) == 6
+            assert bridge._get(cmds.listRelatives("Body_piece", shapes=True, fullPath=True)[0], bridge.ID_ATTR) == bridge._get(shape, bridge.ID_ATTR)
+            try:
+                bridge.goz_receive()
+                raise AssertionError("Empty GoZ list accepted")
+            except ValueError:
+                pass
+        # Renamed and regrouped sources update in place; one Undo reverts the whole batch.
+        cmds.file(new=True, force=True)
+        a, b = cmds.polyCube(name="A")[0], cmds.polyCube(name="B")[0]
+        bridge.goz_send([cmds.listRelatives(n, shapes=True, fullPath=True)[0] for n in (a, b)], launch=False)
+        cmds.rename(cmds.group(a, name="grp") + "|A", "A_renamed")
+        for name in ("hst_A", "hst_B"):
+            sphere = cmds.polySphere(name=name)[0]
+            cmds.select(sphere)
+            mel.eval('gozMaya -o "{}"'.format((root / "Project" / name).as_posix()))
+            cmds.delete(sphere)
+        _returned(root, "hst_A", "hst_B")
+        report = bridge.goz_receive()
+        assert report.count("replaced") == 2 and cmds.ls(assemblies=True)[4:] == ["B", "grp"], (report, cmds.ls(assemblies=True))
+        assert cmds.polyEvaluate("A_renamed", vertex=True) == 382 == cmds.polyEvaluate("B", vertex=True)
+        cmds.undo()
+        assert cmds.polyEvaluate("A_renamed", vertex=True) == 8 == cmds.polyEvaluate("B", vertex=True)
+        # Pre-send options act on the copy only; the source keeps its topology until ZBrush returns.
+        cmds.file(new=True, force=True)
+        cmds.currentUnit(linear="mm")
+        split = cmds.polyCube(name="Split", width=20, height=20, depth=20)[0]
+        cmds.polyChipOff(split + ".f[0]", duplicate=False)
+        split_shape = cmds.listRelatives(split, shapes=True, fullPath=True)[0]
+        assert cmds.polyEvaluate(split_shape, vertex=True) == 12
+        bridge.goz_send([split_shape], launch=False, merge=True, triangulate=True)
+        assert cmds.polyEvaluate(split_shape, vertex=True) == 12 and cmds.polyEvaluate(split_shape, face=True) == 6
+        _returned(root, "hst_Split")
+        assert "replaced" in bridge.goz_receive()
+        assert cmds.polyEvaluate(split_shape, vertex=True) == 8 and cmds.polyEvaluate(split_shape, face=True) == 12
+        cmds.currentUnit(linear="cm")
+    print("HST_GOZ_PASS: merge/triangulate options, in place (cm, mm), hard edges and per-face materials kept, early Receive blocked, "
+          "topology change, rename/regroup, batch undo, face piece")
+
+
+if __name__ == "__main__":
+    try:
+        run()
+        run_goz()
+    finally:
+        maya.standalone.uninitialize()
