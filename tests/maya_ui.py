@@ -185,6 +185,14 @@ def run():
             assert widget.issues.item(widget.issues.rowCount() - 1, 0).text() == "Open borders"
             widget.issues.cellClicked.emit(widget.issues.rowCount() - 1, 0)
             assert ".e[" in cmds.ls(selection=True)[0] and widget.status.text().startswith("Selected"), widget.status.text()
+            # Check offers Fix for n-gons; the fix lands on the scene mesh.
+            capped = cmds.polyCylinder(subdivisionsAxis=12)[0]
+            cmds.select(capped)
+            QtCore.QTimer.singleShot(0, lambda: next(b for b in QtWidgets.QApplication.activeModalWidget().findChildren(
+                QtWidgets.QPushButton) if b.text() == "Fix").click())
+            widget._run(widget._check_send)
+            assert widget.status.text().startswith("Fixed 2 n-gons") and cmds.polyEvaluate(capped, face=True) == 22, widget.status.text()
+            assert widget.issues.item(0, 0).text() == "No issues found"
             form, row, section = widget.sections[0]
             section.click()
             assert not section.isChecked() and not form.isRowVisible(row + 1)

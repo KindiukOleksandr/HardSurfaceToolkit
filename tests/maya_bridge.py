@@ -8,6 +8,7 @@ import tempfile
 import maya.standalone
 maya.standalone.initialize(name="python")
 from maya import cmds, mel
+import maya.api.OpenMaya as om
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hard_surface_toolkit import bridge
@@ -126,6 +127,20 @@ def _hard_edges(shape):
     return count
 
 
+def _volume(shape):
+    """Signed volume from world points: negative means faces point inward."""
+    fn = bridge._mesh_fn(shape)
+    points, total = fn.getPoints(om.MSpace.kWorld), 0.0
+    counts, connects = fn.getVertices()
+    start = 0
+    for count in counts:
+        ids = connects[start:start + count]
+        start += count
+        for i in range(1, count - 1):
+            total += om.MVector(points[ids[0]]) * (om.MVector(points[ids[i]]) ^ om.MVector(points[ids[i + 1]])) / 6
+    return total
+
+
 def run_goz():
     """GoZ transport without ZBrush: a returned .GoZ is simulated by re-exporting through gozMaya."""
     cmds.file(new=True, force=True)
@@ -232,7 +247,23 @@ def run_goz():
         assert "replaced" in bridge.goz_receive()
         assert cmds.polyEvaluate(split_shape, vertex=True) == 8 and cmds.polyEvaluate(split_shape, face=True) == 12
         cmds.currentUnit(linear="cm")
-    print("HST_GOZ_PASS: merge/triangulate options, in place (cm, mm), hard edges and per-face materials kept, early Receive blocked, "
+        # Mirrored source with n-gons: ZBrush gets outward faces; an unchanged return keeps n-gons and hard edges.
+        cmds.file(new=True, force=True)
+        cyl = cmds.polyCylinder(name="Mir", subdivisionsAxis=8)[0]
+        cmds.xform(cyl, scale=(-1, 2, 1), translation=(3, 0, 0))
+        mir = cmds.listRelatives(cyl, shapes=True, fullPath=True)[0]
+        hard, faces = _hard_edges(mir), cmds.polyEvaluate(mir, face=True)
+        assert "2 n-gons split" in bridge.goz_send([mir], launch=False)
+        before = set(cmds.ls(type="mesh", long=True))
+        mel.eval('gozMaya -i "{}"'.format((root / "Project" / "hst_Mir").as_posix()))
+        sent = [n for n in cmds.ls(type="mesh", long=True) if n not in before][0]
+        assert _volume(sent) > 0, "mirrored mesh sent inside out"
+        cmds.delete(cmds.listRelatives(sent, parent=True, fullPath=True))
+        _returned(root, "hst_Mir")
+        assert "updated Mir" in bridge.goz_receive()
+        assert cmds.polyEvaluate(mir, face=True) == faces and _hard_edges(mir) == hard
+        assert abs(_volume(mir) - _volume(cmds.listRelatives(cmds.polyCylinder(subdivisionsAxis=8)[0], shapes=True)[0]) * -2) < 1e-6
+    print("HST_GOZ_PASS: mirrored + n-gon round trip, merge/triangulate options, in place (cm, mm), hard edges and per-face materials kept, early Receive blocked, "
           "topology change, rename/regroup, batch undo, face piece")
 
 

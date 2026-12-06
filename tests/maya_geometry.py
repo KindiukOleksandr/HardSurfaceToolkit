@@ -119,6 +119,30 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             geometry.live_size("Local", "cm")
 
+    def test_fix_crease_smooth(self):
+        cylinder = self.mesh(cmds.polyCylinder(subdivisionsAxis=12)[0])
+        triangle = cmds.polyCube()[0]
+        cmds.polyTriangulate(f"{triangle}.f[0]")
+        welded = cmds.polyCube()[0]
+        cmds.move(*cmds.pointPosition(f"{welded}.vtx[0]"), f"{welded}.vtx[1]", absolute=True)
+        paths = [cylinder, self.mesh(triangle), self.mesh(welded)]
+        kinds = lambda: [issue for issue, _, _ in geometry.diagnose(paths)]
+        self.assertEqual(kinds(), ["Zero-length edges", "N-gons"])
+        self.assertEqual(geometry.fix_issues(paths, geometry.FIXABLE), {"N-gons": 2, "Zero-length edges": 1})
+        self.assertEqual(kinds(), [])
+        self.assertEqual(cmds.polyEvaluate(cylinder, face=True), 22)  # 12-gon caps become 5 quads each
+        self.assertEqual(cmds.polyEvaluate(triangle, face=True), 7)  # existing triangles stay
+        cmds.undo()
+        self.assertEqual(kinds(), ["Zero-length edges", "N-gons"])
+        self.assertEqual(geometry.crease_by_angle([cylinder], 45, 10), 24)  # cap rims only
+        self.assertTrue(geometry.smooth_preview([cylinder], 2))
+        self.assertFalse(geometry.smooth_preview([cylinder], 2))
+        height = cmds.exactWorldBoundingBox(cylinder)[1::3]
+        geometry.smooth([cylinder], 2)
+        self.check_vector(cmds.exactWorldBoundingBox(cylinder)[1::3], height)  # creased caps keep the height
+        cmds.undo()
+        self.assertEqual(cmds.polyEvaluate(cylinder, face=True), 14)
+
     def test_reset_and_freeze(self):
         cube, _ = cmds.polyCube(width=0.1, height=0.2, depth=0.3)
         cmds.move(0.2, 0.3, 0.4, cube)

@@ -540,6 +540,24 @@ class Toolkit(W.QWidget):
         form.addRow("Width", self.bevel_width)
         form.addRow("Segments", self.bevel_segments)
         form.addRow("Depth", self.bevel_depth)
+        crease_angle = self._number("creaseAngle", 30.0, *geometry.CREASE_ANGLE_RANGE, decimals=0)
+        crease_angle.setSuffix("°")
+        crease_angle.setToolTip("Edges whose faces meet sharper than this angle get creased.")
+        crease_level = self._number("creaseLevel", geometry.CREASE_LEVEL_RANGE[1], *geometry.CREASE_LEVEL_RANGE, decimals=1)
+        crease_level.setToolTip("Crease strength: how many subdivision levels the edge stays sharp. 10 is fully sharp.")
+        smooth_level = W.QSpinBox(minimum=geometry.SMOOTH_LEVEL_RANGE[0], maximum=geometry.SMOOTH_LEVEL_RANGE[1])
+        smooth_level.setValue(self.settings.value("smoothLevel", 2, type=int))
+        smooth_level.valueChanged.connect(lambda value: self.settings.setValue("smoothLevel", value))
+        smooth_level.setToolTip("Subdivision level for preview and Apply.")
+        form.addRow("Crease", self._row(crease_angle, self._button(
+            "Crease", lambda: f"Creased {geometry.crease_by_angle(self._paths(), crease_angle.value(), crease_level.value())} edges",
+            tooltip="Crease sharp edges by angle and clear the rest, so Smooth keeps hard-surface shapes.")))
+        form.addRow("Sharpness", crease_level)
+        form.addRow("Smooth", self._row(smooth_level, self._button(
+            "Preview", lambda: "Smooth preview " + ("on" if geometry.smooth_preview(self._paths(), smooth_level.value()) else "off"),
+            tooltip="Toggle smooth mesh preview (key 3) on the selected meshes."), self._button(
+            "Apply", lambda: f"Smoothed {geometry.smooth(self._paths(), smooth_level.value())} meshes. Undo to revert.",
+            tooltip="Subdivide with OpenSubdiv, keeping creases.")))
         form.addRow("Topology", self._button("Check", lambda: self._check_topology(),
                                              tooltip="Find non-manifold, zero-size, n-gon and open-border components."))
         form.addRow(self.issues)
@@ -566,6 +584,8 @@ class Toolkit(W.QWidget):
         form.addRow("Transforms", self._row(
             self._button("Freeze", lambda: self._asset_action("Freeze Transforms")),
             self._button("Reset", reset)))
+        form.addRow("Normals", self._button("Reverse", lambda: self._asset_action("Reverse Normals"),
+                                            tooltip="Flip face direction on the selected meshes."))
         return page
 
     def _bevel_values(self):
@@ -610,10 +630,48 @@ class Toolkit(W.QWidget):
         cmds.select(self.issue_components[row], replace=True)
         return f"Selected {self.issues.item(row, 2).text()} {self.issues.item(row, 0).text().lower()}."
 
+    def _review(self, paths, sending):
+        """Topology check before a send: (go on, status). Chosen fixes run on the source mesh first."""
+        found = geometry.diagnose(paths)
+        self._show_issues(found)
+        if not found:
+            return True, "Checked: no issues."
+        self._show_issues(found)
+        lines = [f"{severity}: {issue}: {geometry.component_count(items):,}" for issue, severity, items in found]
+        fixable = [issue for issue, _, _ in found if issue in geometry.FIXABLE]
+        box = W.QMessageBox(self)
+        box.setWindowTitle("Check before send" if sending else "Check")
+        box.setText("\n".join(lines))
+        box.setInformativeText((f"Fix will repair {', '.join(fixable).lower()} on the scene mesh (one Undo). " if fixable else "")
+                               + "Other issues need manual edits; Select shows them.")
+        fix = box.addButton("Fix and Send" if sending else "Fix", W.QMessageBox.ButtonRole.AcceptRole) if fixable else None
+        send = box.addButton("Send as is", W.QMessageBox.ButtonRole.DestructiveRole) if sending else None
+        select = box.addButton("Select", W.QMessageBox.ButtonRole.ActionRole)
+        box.addButton(W.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(fix or select)
+        box.exec()
+        clicked = box.clickedButton()
+        box.deleteLater()
+        if clicked is select:
+            cmds.select([c for _, _, items in found for c in items], replace=True)
+            return False, "Selected the problem components."
+        if clicked is fix:
+            fixed = geometry.fix_issues(paths, fixable)
+            self._show_issues(geometry.diagnose(paths))
+            return sending, "Fixed " + ", ".join(f"{count} {issue.lower()}" for issue, count in fixed.items()) + ". Undo to revert."
+        return clicked is send, "Sent with known issues." if clicked is send else "Canceled."
+
+    def _check_send(self):
+        return self._review(self._paths(), sending=False)[1]
+
     def _goz_send(self):
         picked = cmds.ls(selection=True, objectsOnly=True, long=True) or []
         skipped = [n.rsplit("|", 1)[-1] for n in picked if not assets.shape_paths([n])]
+        go, checked = self._review(self._paths(), sending=True)
+        if not go:
+            return checked
         message = bridge.goz_send(self._paths(), **self._goz_options())
+        message = (checked + " " if checked.startswith("Fixed") else "") + message
         return message + (". Skipped, not polygon meshes: " + ", ".join(skipped) if skipped else "")
 
     def _goz_options(self):
@@ -628,7 +686,9 @@ class Toolkit(W.QWidget):
             self._button("Mesh", self._goz_send, primary=True,
                          tooltip="Send selected meshes. GoZ in ZBrush updates the same objects."),
             self._button("Faces", lambda: bridge.goz_send_piece(**self._goz_options()),
-                         tooltip="Send selected faces as a piece. It returns as a new object.")))
+                         tooltip="Send selected faces as a piece. It returns as a new object."),
+            self._button("Check", self._check_send,
+                         tooltip="Find topology issues on the selected meshes and offer to fix them. Send runs it too.")))
         self.goz_checks = {}
         for key, label, tip in (
                 ("merge", "Merge vertices", "Weld coincident vertices on the sent copy. Open seams split when ZBrush subdivides."),

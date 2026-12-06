@@ -95,6 +95,9 @@ def _snapshot(shape, name):
     copied = om.MFnMesh().copy(source.object(), selection.getDependNode(0))
     om.MFnMesh(copied).setPoints(source.getPoints(om.MSpace.kWorld), om.MSpace.kObject)
     cmds.sets(transform, edit=True, forceElement="initialShadingGroup")
+    # Mirrored source (negative scale): baked world points turn the faces inside out; restore the winding.
+    if source.dagPath().inclusiveMatrix().det4x4() < 0:
+        cmds.polyNormal(transform, normalMode=0, userNormalMode=0, constructionHistory=False)
     return transform
 
 
@@ -383,7 +386,11 @@ def _goz_append_subtools():
         config.write_text(fixed, encoding="utf-8")
 
 
-def _goz_launch(project, names, launch):
+def _ngons(shape):
+    return sum(1 for c in _mesh_fn(shape).getVertices()[0] if c > 4)
+
+
+def _goz_launch(project, names, launch, ngons=0):
     objects = [str(project / n).replace("\\", "/") for n in names]
     (GOZ_ROOT / "GoZBrush" / "GoZ_ObjectList.txt").write_text("\n".join(objects) + "\n", encoding="utf-8")
     (GOZ_ROOT / "GoZBrush" / "GoZ_Application.txt").write_text("Maya", encoding="utf-8")
@@ -391,11 +398,13 @@ def _goz_launch(project, names, launch):
     goz_listen()
     if launch:
         subprocess.Popen([str(GOZ_ROOT / "GoZBrush" / "GoZBrushFromApp.exe")], cwd=str(GOZ_ROOT / "GoZBrush"))
-    return "Sent to ZBrush: " + ", ".join(names)
+    note = "; {} n-gons split into quads/tris (ZBrush has no n-gons, restored on return if topology is kept)".format(ngons) if ngons else ""
+    return "Sent to ZBrush: " + ", ".join(names) + note
 
 
 def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, triangulate=False):
-    """Export a world-space snapshot; the source mesh, its history and transform stay untouched."""
+    """Export a world-space snapshot; the source mesh, its history and transform stay untouched.
+    Returns the n-gon count GoZ splits on the way to ZBrush."""
     snapshot = _snapshot(shape, name)
     try:
         if faces is not None:
@@ -410,6 +419,7 @@ def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, trian
             cmds.polyMergeVertex(snapshot, distance=distance, constructionHistory=False)
         if triangulate:
             cmds.polyTriangulate(snapshot, constructionHistory=False)
+        ngons = _ngons(snapshot)
         cmds.select(snapshot, replace=True)
         (project / (name + ".GoZ")).unlink(missing_ok=True)
         mel.eval('gozMaya -o "{}"'.format(str(project / name).replace("\\", "/")))
@@ -421,6 +431,7 @@ def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, trian
             (project / (name + ".ztn")).touch()
     finally:
         cmds.delete(snapshot)
+    return ngons
 
 
 def _goz_entry(kind, shape, exported):
@@ -444,20 +455,20 @@ def goz_send(paths, launch=True, merge=False, triangulate=False):
         raise ValueError("Select at least one mesh")
     project = _goz_project()
     selection = cmds.ls(selection=True, long=True) or []
-    taken, entries, known = set(), {}, _goz_map(project)
+    taken, entries, known, ngons = set(), {}, _goz_map(project), 0
     try:
         for shape in shapes:
             if not cmds.referenceQuery(shape, isNodeReferenced=True) and not _get(shape, ID_ATTR):
                 _set(shape, ID_ATTR, uuid.uuid4().hex)
             name = _goz_name(shape, taken)
             asset_id = _get(shape, ID_ATTR)
-            _goz_export(shape, name, project, fresh=not asset_id or known.get(name, {}).get("id") != asset_id,
+            ngons += _goz_export(shape, name, project, fresh=not asset_id or known.get(name, {}).get("id") != asset_id,
                         merge=merge, triangulate=triangulate)
             entries[name] = _goz_entry("mesh", shape, project / (name + ".GoZ"))
     finally:
         cmds.select(selection, replace=True) if selection else cmds.select(clear=True)
     _goz_map(project, entries)
-    return _goz_launch(project, entries, launch)
+    return _goz_launch(project, entries, launch, ngons)
 
 
 def goz_send_piece(launch=True, merge=False, triangulate=False):
@@ -472,16 +483,16 @@ def goz_send_piece(launch=True, merge=False, triangulate=False):
         by_shape.setdefault(_shape(shape), []).append(int(index))
     project = _goz_project()
     selection = cmds.ls(selection=True, long=True) or []
-    taken, entries = set(), {}
+    taken, entries, ngons = set(), {}, 0
     try:
         for shape, indices in by_shape.items():
             name = _goz_name(shape, taken) + PIECE_SUFFIX
-            _goz_export(shape, name, project, indices, merge=merge, triangulate=triangulate)
+            ngons += _goz_export(shape, name, project, indices, merge=merge, triangulate=triangulate)
             entries[name] = _goz_entry("piece", shape, project / (name + ".GoZ"))
     finally:
         cmds.select(selection, replace=True)
     _goz_map(project, entries)
-    return _goz_launch(project, entries, launch)
+    return _goz_launch(project, entries, launch, ngons)
 
 
 def _quiet(operation):
@@ -522,11 +533,18 @@ def _topology(shape):
     return list(counts), list(connects)
 
 
+def _edges(shape):
+    fn = _mesh_fn(shape)
+    return {frozenset(fn.getEdgeVertices(i)) for i in range(fn.numEdges)}
+
+
 def _goz_replace(source, copy):
     """Apply the returned mesh to the source; transform, pivot, name, tags and shading stay.
-    Same vertex layout: only positions change, so hard edges, UVs and per-face materials survive."""
+    Same vertices and every source edge kept: only positions change, so n-gons (GoZ splits them),
+    hard edges, UVs and per-face materials survive."""
     shape = cmds.listRelatives(copy, shapes=True, fullPath=True, noIntermediate=True)[0]
-    if _topology(shape) == _topology(source):
+    if (cmds.polyEvaluate(shape, vertex=True) == cmds.polyEvaluate(source, vertex=True)
+            and _edges(source) <= _edges(shape)):
         cmds.polyTransfer(source, alternateObject=copy, vertices=True, uvSets=False, vertexColor=False)
         cmds.delete(source, constructionHistory=True)
         cmds.delete(copy)

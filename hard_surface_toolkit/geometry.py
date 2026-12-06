@@ -20,6 +20,10 @@ SHORT_EDGE_CM = 1e-5
 SEVERITY = ("Error", "Warning", "Info")
 ISSUES = {"Non-manifold edges": "Error", "Non-manifold vertices": "Error", "Lamina faces": "Error",
           "Zero-area faces": "Error", "Zero-length edges": "Warning", "N-gons": "Warning", "Open borders": "Info"}
+FIXABLE = ("N-gons", "Zero-length edges")  # diagnose() kinds fix_issues() repairs, in repair order
+CREASE_ANGLE_RANGE = (1.0, 179.0)
+CREASE_LEVEL_RANGE = (0.0, 10.0)  # Maya crease: 10 and above is fully sharp
+SMOOTH_LEVEL_RANGE = (1, 4)
 _TRANSFORM_AXES = "xyz"
 
 
@@ -412,3 +416,86 @@ def reset_transforms(paths):
             cmds.setAttr(path + ".rotate", 0, 0, 0)
             cmds.setAttr(path + ".scale", 1, 1, 1)
     return len(transforms)
+
+
+def _issue(paths, issue):
+    return next((components for kind, _, components in diagnose(paths) if kind == issue), [])
+
+
+def fix_issues(paths, issues):
+    """Repair the chosen FIXABLE issues on the source meshes in one Undo step; returns {issue: count}.
+    N-gons become quads (triangles where quads do not fit); zero-length edges collapse."""
+    meshes = _mesh_paths(paths)
+    ensure_local(meshes, "Fix")
+    fixed = {}
+    with undo("Fix topology"):
+        for issue in (i for i in FIXABLE if i in issues):
+            # Re-diagnose per kind: every repair renumbers components.
+            components = _issue(meshes, issue)
+            fixed[issue] = component_count(components)
+            if not components:
+                continue
+            if issue == "N-gons":
+                for path in meshes:
+                    faces = [c for c in components if c.startswith(path + ".")]
+                    if not faces:
+                        continue
+                    before = cmds.polyEvaluate(path, face=True)
+                    cmds.polyTriangulate(faces)
+                    # Triangulation keeps each n-gon index for its first triangle and appends the rest.
+                    created = _components(path, "f", range(before, cmds.polyEvaluate(path, face=True)))
+                    cmds.polyQuad(faces + created, angle=30, keepGroupBorder=True, keepTextureBorders=True,
+                                  keepHardEdges=True, worldSpace=True)
+            else:
+                vertices = cmds.polyListComponentConversion(components, toVertex=True)
+                cmds.polyMergeVertex(vertices, distance=scene_units(SHORT_EDGE_CM))
+    return fixed
+
+
+def crease_by_angle(paths, angle=30.0, level=CREASE_LEVEL_RANGE[1]):
+    """Crease every edge whose faces meet sharper than angle (degrees); clear creases elsewhere.
+    Returns the creased edge count."""
+    meshes = _mesh_paths(paths)
+    ensure_local(meshes, "Crease")
+    limit = math.radians(angle)
+    sharp = []
+    for path in meshes:
+        dag = _dag(path)
+        mesh = om.MFnMesh(dag)
+        indices = []
+        edges = om.MItMeshEdge(dag)
+        while not edges.isDone():
+            faces = edges.getConnectedFaces()
+            if len(faces) == 2 and mesh.getPolygonNormal(faces[0], om.MSpace.kWorld).angle(
+                    mesh.getPolygonNormal(faces[1], om.MSpace.kWorld)) > limit + 1e-6:
+                indices.append(edges.index())
+            edges.next()
+        sharp.append((path, indices))
+    with undo("Crease by angle"):
+        for path, indices in sharp:
+            cmds.polyCrease(path + ".e[*]", value=0)
+            if indices:
+                cmds.polyCrease(_components(path, "e", indices), value=level)
+    return sum(len(indices) for _, indices in sharp)
+
+
+def smooth_preview(paths, level=2):
+    """Toggle Maya smooth mesh preview (key 3) at level; creases shape it. Returns True when now on."""
+    meshes = _mesh_paths(paths)
+    on = not any(cmds.getAttr(path + ".displaySmoothMesh") for path in meshes)
+    with undo("Smooth preview"):
+        for path in meshes:
+            cmds.setAttr(path + ".smoothLevel", level)
+            cmds.setAttr(path + ".displaySmoothMesh", 2 if on else 0)
+    return on
+
+
+def smooth(paths, level=2):
+    """Subdivide with OpenSubdiv Catmull-Clark, keeping creases; turns the preview off. Returns mesh count."""
+    meshes = _mesh_paths(paths)
+    ensure_local(meshes, "Smooth")
+    with undo("Smooth"):
+        for path in meshes:
+            cmds.setAttr(path + ".displaySmoothMesh", 0)
+            cmds.polySmooth(path, divisions=level, subdivisionType=2, osdCreaseMethod=1)
+    return len(meshes)
