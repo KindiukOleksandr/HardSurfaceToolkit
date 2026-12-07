@@ -608,6 +608,34 @@ def _classified(paths, action, angle, smart):
     return [(path, *_sharp_edges(path, scope, angle, smart)) for path, scope in _scoped(meshes, "e").items()]
 
 
+def _crease(path, edges, value):
+    """polyCrease that leaves the selection alone once kept_selection restores it: the command's edge selection is
+    applied lazily on the mesh's next evaluation, so evaluate now (it otherwise narrowed the next action's scope)."""
+    cmds.polyCrease(_components(path, "e", edges), value=value)
+    om.MFnMesh(_dag(path)).getPoints()
+
+
+def remove_creases(path, edges=None):
+    """Remove crease data from edges (default: zero-value entries only), never set 0: the GoZ plugin sends every
+    edge with crease data, 0 included, as creased to ZBrush (probe 2026-12-07: 3 creased + 9 zeroed arrived as 12).
+    polyCrease operation=1 is ignored on meshes without history, so clear all and re-crease the rest (undoable)."""
+    try:
+        ids, values = om.MFnMesh(_dag(path)).getCreaseEdges()
+    except RuntimeError:  # never creased: no crease data
+        return
+    drop = set(edges or ())
+    keep = {}
+    for edge, value in zip(ids, values):
+        if value > 0 and edge not in drop:
+            keep.setdefault(value, []).append(edge)
+    if len(ids) == sum(map(len, keep.values())):
+        return
+    cmds.polyCrease(path + ".e[*]", operation=2)
+    for value, kept in keep.items():
+        _crease(path, kept, value)
+    om.MFnMesh(_dag(path)).getPoints()  # see _crease
+
+
 def crease_by_angle(paths, angle=CREASE_ANGLE_DEFAULT, level=CREASE_LEVEL_RANGE[1], smart=False):
     """Crease every edge whose faces meet sharper than angle (degrees); clear creases on the other edges.
     Smart skips bevel and fillet segments (see _sharp_edges). Works on the selected edges (faces and vertices
@@ -616,9 +644,9 @@ def crease_by_angle(paths, angle=CREASE_ANGLE_DEFAULT, level=CREASE_LEVEL_RANGE[
     with undo("Smart crease" if smart else "Crease by angle"), kept_selection():  # polyCrease selects its edges
         for path, indices, rest in sharp:
             if rest:
-                cmds.polyCrease(_components(path, "e", rest), value=0)
+                remove_creases(path, rest)
             if indices:
-                cmds.polyCrease(_components(path, "e", indices), value=level)
+                _crease(path, indices, level)
     return sum(len(indices) for _, indices, _ in sharp)
 
 
@@ -639,7 +667,7 @@ def uncrease(paths):
             cleared.append((path, creased))
     with undo("Uncrease"), kept_selection():
         for path, creased in cleared:
-            cmds.polyCrease(_components(path, "e", creased), value=0)
+            remove_creases(path, creased)
     return sum(len(creased) for _, creased in cleared)
 
 
@@ -663,7 +691,7 @@ def crease_selected(paths, level=CREASE_LEVEL_RANGE[1]):
     with undo("Crease"), kept_selection():  # polyCrease selects its edges
         for path, edges in chosen:
             if edges:
-                cmds.polyCrease(_components(path, "e", edges), value=level)
+                _crease(path, edges, level)
     return sum(len(edges) for _, edges in chosen)
 
 
@@ -678,6 +706,49 @@ def smart_hard_soft(paths, angle):
             if indices:
                 cmds.polySoftEdge(_components(path, "e", indices), angle=0, constructionHistory=False)
     return sum(len(indices) for _, indices, _ in sharp)
+
+
+def _split_edges(paths, action, keep):
+    """[(mesh, edges where keep(mesh fn, edge, creases), the other edges)] within the selected components or whole
+    selected meshes. creases: {edge: value > 0}."""
+    meshes = _mesh_paths(paths)
+    ensure_local(meshes, action)
+    out = []
+    for path, scope in _scoped(meshes, "e").items():
+        mesh = om.MFnMesh(_dag(path))
+        try:
+            creases = {edge: value for edge, value in zip(*mesh.getCreaseEdges()) if value > 0}
+        except RuntimeError:  # never creased
+            creases = {}
+        edges = range(mesh.numEdges) if scope is None else scope
+        chosen = [edge for edge in edges if keep(mesh, edge, creases)]
+        picked = set(chosen)
+        out.append((path, chosen, [edge for edge in edges if edge not in picked]))
+    return out
+
+
+def hard_from_creases(paths):
+    """Creased edges hard, the other edges soft. Returns the hard edge count."""
+    split = _split_edges(paths, "Hard from creases", lambda mesh, edge, creases: edge in creases)
+    with undo("Hard from creases"), kept_selection():
+        for path, hard, soft in split:  # one call per mesh: polySoftEdge refuses several objects
+            if soft:
+                cmds.polySoftEdge(_components(path, "e", soft), angle=180, constructionHistory=False)
+            if hard:
+                cmds.polySoftEdge(_components(path, "e", hard), angle=0, constructionHistory=False)
+    return sum(len(hard) for _, hard, _ in split)
+
+
+def crease_from_hard(paths, level=CREASE_LEVEL_RANGE[1]):
+    """Hard edges creased at level, creases cleared on the soft ones. Returns the creased edge count."""
+    split = _split_edges(paths, "Crease from hard", lambda mesh, edge, creases: not mesh.isEdgeSmooth(edge))
+    with undo("Crease from hard"), kept_selection():
+        for path, hard, soft in split:
+            if soft:
+                remove_creases(path, soft)
+            if hard:
+                _crease(path, hard, level)
+    return sum(len(hard) for _, hard, _ in split)
 
 
 def smooth_preview(paths, level=SMOOTH_LEVEL_DEFAULT):
@@ -709,6 +780,101 @@ COPY_COUNT_DEFAULT = 4
 COPY_MOVE_RANGE = (-1e6, 1e6)  # scene units
 COPY_ROTATE_RANGE = (-360.0, 360.0)
 COPY_SCALE_RANGE = (0.001, 1000.0)  # magnitude; negative mirrors
+COPY_SPACES = ("World", "Object")  # axes of Move and Rotate: world or each source's own orientation
+FULL_TURN = 360.0
+
+
+_FLAT_RATIO = 1e-6  # eigenvalue gap below which an axis is undefined (a single vertex, a straight edge)
+
+
+def selection_frame(picked=None):
+    """(center, [x, y, z] unit axes) of the selected components in world space. y is the axis the selection is
+    thinnest along: a face patch's normal, an edge loop's direction (along a tube); x its longest extent. Faces
+    orient y like their area-weighted normal. Center (scene units) is the middle of the extents in that frame."""
+    import numpy  # bundled with Maya 2026; only this needs it
+    picked = _picked() if picked is None else picked
+    if not picked:
+        raise ValueError("Select vertices, edges or faces.")
+    points, normal = [], om.MVector()
+    for path, items in picked.items():
+        mesh = om.MFnMesh(_dag(path))
+        world = mesh.getPoints(om.MSpace.kWorld)
+        points += [list(world[i])[:3] for i in _indices(cmds.polyListComponentConversion(items, toVertex=True))]
+        faces = [item for item in items if ".f[" in item]
+        polygons = om.MItMeshPolygon(_dag(path))
+        for face in _indices(faces) if faces else []:
+            polygons.setIndex(face)
+            normal += polygons.getNormal(om.MSpace.kWorld) * polygons.getArea(om.MSpace.kWorld)
+    data = numpy.array(points)
+    values, vectors = numpy.linalg.eigh(numpy.cov((data - data.mean(axis=0)).T) if len(data) > 1 else numpy.zeros((3, 3)))
+    scale = max(values[-1], 0.0)
+    if scale <= 0:  # one vertex: no direction, world axes
+        axes = [om.MVector(1, 0, 0), om.MVector(0, 1, 0), om.MVector(0, 0, 1)]
+    else:
+        x = om.MVector(*vectors[:, 2])
+        if values[1] <= scale * _FLAT_RATIO:  # straight line: pick the normal least aligned with it
+            y = min((om.MVector(0, 1, 0), om.MVector(1, 0, 0), om.MVector(0, 0, 1)), key=lambda a: abs(a * x))
+            y = (y - x * (y * x)).normal()
+        else:
+            y = om.MVector(*vectors[:, 0])
+        x = _positive(x)  # eigenvector signs are arbitrary: point axes the world's way, no needless 180° turns
+        y = (-y if y * normal < 0 else y) if normal.length() > 0 else _positive(y)
+        axes = [x, y, (x ^ y).normal()]
+    local = [[om.MVector(*point) * axis for axis in axes] for point in points]
+    middle = [(min(p[i] for p in local) + max(p[i] for p in local)) / 2 for i in range(3)]
+    center = axes[0] * middle[0] + axes[1] * middle[1] + axes[2] * middle[2]
+    return om.MVector(*(scene_units(value) for value in center)), axes  # the API works in centimeters
+
+
+def _positive(axis):
+    """The axis with its largest world component positive."""
+    return -axis if max(axis, key=abs) < 0 else axis
+
+
+MANIP_TOOLS = (("moveSuperContext", "Move", "manipMoveContext"), ("scaleSuperContext", "Scale", "manipScaleContext"),
+               ("RotateSuperContext", "Rotate", "manipRotateContext"))  # Maya tool, its manip context, command
+
+
+def _each_tool(action):
+    """Run action(context name, context command) with each transform tool current: manipPivot and D-click edit
+    only the current tool's pivot, so setting one tool left another's pivot drawn on top (owner, 2026-12-07)."""
+    current = cmds.currentCtx()
+    try:
+        for tool, name, command in MANIP_TOOLS:
+            cmds.setToolTo(tool)
+            action(name, getattr(cmds, command))
+    finally:
+        cmds.setToolTo(current)
+
+
+def pivot_to_selection():
+    """Put the component pivot of Move, Scale and Rotate at the selection center, oriented by selection_frame
+    (Maya switches each tool to custom orientation). Hold D and click a face, edge or vertex afterwards to take its
+    orientation only: the position stays (snapPivotPos off until reset_pivot). Returns (center, Euler degrees)."""
+    center, (x, y, z) = selection_frame()
+    euler = om.MTransformationMatrix(om.MMatrix([*x, 0, *y, 0, *z, 0, 0, 0, 0, 1])).rotation()
+    radians = [euler.x, euler.y, euler.z]
+    unit = om.MAngle.uiUnit()
+    orientation = [om.MAngle(value).asUnits(unit) for value in radians]
+
+    def apply(name, context):
+        # useManipPivot: Scale and Rotate otherwise keep their own pivot (Scale sat at the origin). pivotOriHandle
+        # off: the custom pivot's rotate handle drew over the manipulator. snapPivotPos off: D-click orients only.
+        extra = {} if name == "Move" else {"useManipPivot": True}
+        context(name, edit=True, pivotOriHandle=False, snapPivotPos=False, snapPivotOri=True, **extra)
+        cmds.manipPivot(position=list(center), orientation=orientation)
+
+    _each_tool(apply)
+    return center, [math.degrees(value) for value in radians]
+
+
+def reset_pivot():
+    """Back to Maya's default pivot on every transform tool, and D-click snapping position again."""
+    def apply(name, context):
+        context(name, edit=True, snapPivotPos=True)
+        cmds.manipPivot(reset=True)
+
+    _each_tool(apply)
 
 
 def _translation(vector):
@@ -730,45 +896,83 @@ def _copy_pivot(transforms, source, justify):
     return om.MVector(_justified(box[:3], box[3:], justify, [(box[i] + box[i + 3]) / 2 for i in range(3)]))
 
 
-def copy_step(pivot, translate, rotate, scale):
-    """One Copy and Transform step in world space: scale and rotate about pivot, then translate.
-    Copy k gets step^k, so rotation, scale and offset accumulate like Houdini Copy and Transform."""
+def _frame(world):
+    """Orientation of a world matrix, without scale or position: the axes Object space moves and turns along."""
+    return om.MTransformationMatrix(om.MMatrix(world)).rotation(asQuaternion=True).asMatrix()
+
+
+def spread(rotate, count):
+    """Per-copy rotation that spreads rotate (the total) over the row: a whole number of turns gives a closed ring
+    of count + 1 objects (source included, last copy not on top of the source), any other angle an arc whose last
+    copy ends at the total."""
+    return [value / (count + 1) if value and not value % FULL_TURN else value / count for value in rotate]
+
+
+def copy_step(pivot, translate, rotate, scale, frame=None):
+    """One Copy and Transform step in world space: scale and rotate about pivot, then translate. frame (_frame):
+    rotate and translate along those axes instead of world ones. Copy k gets step^k, so rotation, scale and offset
+    accumulate like Houdini Copy and Transform."""
     rotation = om.MTransformationMatrix()
     rotation.setScale((scale, scale, scale), om.MSpace.kTransform)
     rotation.setRotation(om.MEulerRotation(*(math.radians(value) for value in rotate)))
-    return _translation(-pivot) * rotation.asMatrix() * _translation(pivot + om.MVector(translate))
+    turn, offset = rotation.asMatrix(), om.MVector(translate)
+    if frame is not None:
+        turn, offset = frame.inverse() * turn * frame, offset * frame
+    return _translation(-pivot) * turn * _translation(pivot + offset)
+
+
+def copy_sources(paths):
+    """{source transform: world matrix} for Copy and transform; pass it back as originals on live edits."""
+    return {path: cmds.xform(path, query=True, worldSpace=True, matrix=True)
+            for path in _parentmost(_transform_paths(paths))}
 
 
 def copy_transform(paths, count, translate=(0, 0, 0), rotate=(0, 0, 0), scale=1.0, pivot="Bounds",
-                   instance=False, replace=(), accumulate=True, justify=("Center",) * 3):
+                   instance=False, replace=(), accumulate=True, justify=("Center",) * 3, originals=None,
+                   space="World", spread_rotate=False):
     """Make count copies of the selected objects, each one step further. replace: copies of an earlier run
     deleted in the same Undo step (live edit). pivot: PIVOT_SOURCES; Bounds uses justify per axis (Skip = center).
-    accumulate=False gives every copy the same rotate and scale
-    while the offset still steps. Returns the new copy paths."""
+    accumulate=False gives every copy and the source itself the same rotate and scale while the offset still
+    steps (otherwise the source looked like a copy that ignored the rotation). originals (copy_sources): the
+    sources' matrices before the first run, restored first so live edits never stack. space: COPY_SPACES.
+    spread_rotate: rotate is the total for the whole row (see spread), which implies accumulate.
+    Returns the new copy paths."""
+    if space not in COPY_SPACES:
+        raise ValueError("Choose World or Object space.")
+    if spread_rotate:
+        rotate, accumulate = spread(rotate, count), True
     if not COPY_COUNT_RANGE[0] <= count <= COPY_COUNT_RANGE[1]:
         raise ValueError(f"Copies must be {COPY_COUNT_RANGE[0]} to {COPY_COUNT_RANGE[1]}.")
     if not COPY_SCALE_RANGE[0] <= abs(scale) <= COPY_SCALE_RANGE[1]:
         raise ValueError(f"Scale must be {COPY_SCALE_RANGE[0]:g} to {COPY_SCALE_RANGE[1]:g}.")
     transforms = _parentmost(_transform_paths(paths))
-    shared = _copy_pivot(transforms, pivot, justify)
+    settable = ("translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ", "scaleX", "scaleY", "scaleZ")
     copies = []
     with undo("Copy and transform"):
         stale = [path for path in replace if cmds.objExists(path)]
         if stale:
             cmds.delete(stale)
+        for path, matrix in (originals or {}).items():
+            if path in transforms:
+                cmds.xform(path, worldSpace=True, matrix=matrix)
+        shared = _copy_pivot(transforms, pivot, justify)
         for path in transforms:
             point = shared if shared is not None else om.MVector(cmds.xform(path, query=True, worldSpace=True, rotatePivot=True))
-            step = copy_step(point, translate, rotate, scale)
-            fixed = copy_step(point, (0, 0, 0), rotate, scale)
             world = om.MMatrix(cmds.xform(path, query=True, worldSpace=True, matrix=True))
+            frame = _frame(world) if space == "Object" else None
+            step = copy_step(point, translate, rotate, scale, frame)
+            fixed = copy_step(point, (0, 0, 0), rotate, scale, frame)
+            offset = om.MVector(translate) * frame if frame is not None else om.MVector(translate)
             current = om.MMatrix()
             for k in range(1, count + 1):
-                current = current * step if accumulate else fixed * _translation(om.MVector(translate) * k)
+                current = current * step if accumulate else fixed * _translation(offset * k)
                 made = cmds.instance(path)[0] if instance else cmds.duplicate(path, returnRootsOnly=True)[0]
                 full = path.rsplit("|", 1)[0] + "|" + made.rsplit("|", 1)[-1]
-                _ensure_settable([full], "translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ",
-                                 "scaleX", "scaleY", "scaleZ")
+                _ensure_settable([full], *settable)
                 cmds.xform(full, worldSpace=True, matrix=list(world * current))
                 copies.append(full)
+            if not accumulate and (any(rotate) or scale != 1):
+                _ensure_settable([path], *settable)
+                cmds.xform(path, worldSpace=True, matrix=list(world * fixed))
         cmds.select(transforms, replace=True)  # sources stay selected so live edits can rebuild the copies
     return copies

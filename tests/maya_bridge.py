@@ -144,6 +144,12 @@ def _volume(shape):
 def run_goz():
     """GoZ transport without ZBrush: a returned .GoZ is simulated by re-exporting through gozMaya."""
     cmds.file(new=True, force=True)
+    zeroed = cmds.polyCube()[0]  # GoZ sends every edge with crease data, 0 included, as creased
+    cmds.polyCrease(zeroed + ".e[0:2]", value=10)
+    cmds.polyCrease(zeroed + ".e[3:11]", value=0)
+    copy = bridge._snapshot(cmds.listRelatives(zeroed, shapes=True, fullPath=True)[0], "zeroed_copy")
+    assert sorted(bridge._mesh_fn(copy).getCreaseEdges()[0]) == [0, 1, 2], "zero creases must not reach GoZ"
+    cmds.file(new=True, force=True)
     with tempfile.TemporaryDirectory(prefix="hst_goz_") as directory:
         root = Path(directory)
         (root / "GoZBrush").mkdir()
@@ -166,6 +172,7 @@ def run_goz():
             listing = root / "GoZBrush" / "GoZ_ObjectList.txt"
             assert "IMPORT_AS_SUBTOOL	=	TRUE" in (root / "GoZBrush" / "GoZ_Config.txt").read_text()
             assert listing.read_text().strip().endswith("Project/hst_Body") and (root / "Project" / "hst_Body.GoZ").is_file()
+            assert b"GoZMesh_hst_Body\x00" in (root / "Project" / "hst_Body.GoZ").read_bytes()[:200], "stable mesh name"
             ztn = root / "Project" / "hst_Body.ztn"
             assert ztn.read_bytes() == b""
             own = (root / "Project" / "hst_Body").as_posix()
@@ -176,6 +183,9 @@ def run_goz():
             ztn.write_text(parent)
             bridge.goz_send([shape], launch=False)
             assert ztn.read_text() == parent, "a known mesh must keep ZBrush's tool link (reset = duplicate subtool)"
+            bridge.goz_send([shape], launch=False, active=True)
+            assert ztn.read_bytes() == b"", "As New drops the link"
+            ztn.write_text(parent)
             ztn.write_text(own)
             bridge._goz_map(root / "Project", {"hst_Body": {"kind": "mesh", "source": "", "id": "other"}})
             bridge.goz_send([shape], launch=False)

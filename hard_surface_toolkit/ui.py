@@ -597,7 +597,10 @@ class Toolkit(W.QWidget):
             self._button("Smart", lambda: crease(True), tooltip="Crease hard-surface corners sharper than the angle, skipping "
                          "bevel and fillet segments; clear the rest. Selected components, or whole selected meshes."),
             self._button("By Angle", lambda: crease(False), tooltip="Crease every edge sharper than the angle and clear the rest. "
-                         "Selected components, or whole selected meshes.")))
+                         "Selected components, or whole selected meshes."),
+            self._button("From Hard", lambda: f"Creased {geometry.crease_from_hard(self._paths(), crease_level.value())} hard edges, "
+                         "cleared the rest. Undo to revert.", tooltip="Crease the hard edges at Sharpness and clear creases on "
+                         "soft ones. Selected components, or whole selected meshes.")))
         form.addRow("Smooth level", smooth_level)
         form.addRow("Smooth", self._row(self._button(
             "Preview", lambda: "Smooth preview " + ("on" if geometry.smooth_preview(self._paths(), smooth_level.value()) else "off"),
@@ -644,7 +647,9 @@ class Toolkit(W.QWidget):
                                                             ("By Angle", "Harden edges sharper than an angle, soften the rest.")))))
         form.addRow("Smart edges", self._row(self._button(
             "Smart Hard/Soft", lambda: self._asset_action("Smart Hard/Soft"),
-            tooltip="Harden hard-surface corners sharper than an angle, skipping bevel and fillet segments; soften the rest.")))
+            tooltip="Harden hard-surface corners sharper than an angle, skipping bevel and fillet segments; soften the rest."),
+            self._button("From Creases", lambda: f"Hardened {geometry.hard_from_creases(self._paths())} creased edges, softened the rest. "
+                         "Undo to revert.", tooltip="Harden the creased edges and soften the rest. Selected components, or whole selected meshes.")))
         form.addRow("Faces", self._row(self._button("Reverse", lambda: self._asset_action("Reverse Normals"),
                                                     tooltip="Flip face direction on the selected meshes."),
                                        self._button("Weighted", lambda: self._asset_action("Weighted Normals"),
@@ -665,6 +670,19 @@ class Toolkit(W.QWidget):
                          tooltip="Move each pivot to its own bounds per axis."),
             self._button("Origin", lambda: f"Moved {geometry.set_pivot(self._paths(), None)} pivots to the origin",
                          tooltip="Move pivots to the world origin.")))
+
+        def components_pivot():
+            center, angles = geometry.pivot_to_selection()
+            return ("Pivot at " + ", ".join(self._format(v) for v in center) + ", turned "
+                    + ", ".join(f"{v:.1f}°" for v in angles) + ". Move and Scale follow it; D-click a face to turn it.")
+
+        form.addRow("Components", self._row(
+            self._button("Pivot to Selection", components_pivot,
+                         tooltip="Put the Move and Scale manipulator at the center of the selected vertices, edges or faces, "
+                                 "turned to them: Y along a face normal or an edge loop's direction, X along the longest side. "
+                                 "Then hold D and click a face, edge or vertex to take its orientation; the pivot stays."),
+            self._button("Reset Pivot", lambda: (geometry.reset_pivot(), "Pivot reset to Maya's default.")[1],
+                         tooltip="Return the component pivot to Maya's default; D-click snaps position again.")))
 
         mirror_axis = self._segmented(XYZ, "mirrorAxisSeg", "X")
         plane = self._segmented(tuple(geometry.MIRROR_PLANES), "mirrorPlane",
@@ -742,6 +760,14 @@ class Toolkit(W.QWidget):
         instance.setChecked(self.settings.value("copyInstance", False, type=bool))
         instance.toggled.connect(lambda value: self.settings.setValue("copyInstance", value))
         _default(instance, False)
+        space = self._segmented(geometry.COPY_SPACES, "copySpace", "World",
+                                "Axes Move and Rotate use: world, or each object's own orientation (along a tilted part).")
+        spread = W.QCheckBox("Spread")
+        spread.setToolTip("Rotate is the total for the whole row: 360 makes a closed ring (source included), "
+                          "another angle an arc that ends there. Copies sets how many.")
+        spread.setChecked(self.settings.value("copySpread", False, type=bool))
+        spread.toggled.connect(lambda value: self.settings.setValue("copySpread", value))
+        _default(spread, False)
         accumulate = W.QCheckBox("Accumulate")
         accumulate.setToolTip("On: each copy adds the rotate and scale again, like Houdini. Off: every copy gets the same rotate and scale; Move still spaces them.")
         accumulate.setChecked(self.settings.value("copyAccumulate", True, type=bool))
@@ -752,32 +778,38 @@ class Toolkit(W.QWidget):
             box.setButtonSymbols(W.QAbstractSpinBox.ButtonSymbols.NoButtons)  # wheel, arrow keys and typing still work
             box.setObjectName("hstVector")
         for axis, box in zip(AXES, move):
-            box.setToolTip(f"Offset per copy along world {axis.upper()} in scene units.")
+            box.setToolTip(f"Offset per copy along {axis.upper()} (world or object, see Space) in scene units.")
         for axis, box in zip(AXES, turn):
-            box.setToolTip(f"Rotation per copy around {axis.upper()}; see Accumulate.")
+            box.setToolTip(f"Rotation per copy around {axis.upper()} (total with Spread); see Accumulate and Space.")
         for axis, box in zip(AXES * 2, (*move, *turn)):
             box.setProperty("axis", axis.upper())
         scale.setToolTip("Uniform scale per copy; with Accumulate, 0.9 shrinks each copy further.")
         self.copy_run = None
 
-        def run(replace=()):
+        def run(replace=(), originals=None):
             sources = self._paths()
+            originals = originals or geometry.copy_sources(sources)
             copies = geometry.copy_transform(sources, count.value(), [b.value() for b in move], [b.value() for b in turn],
                                              scale.value(), pivot.currentText(), instance.isChecked(), replace,
-                                             accumulate.isChecked(), [row.currentText() for row in justify])
-            self.copy_run = (sources, copies)
+                                             accumulate.isChecked(), [row.currentText() for row in justify], originals,
+                                             space.currentText(), spread.isChecked())
+            self.copy_run = (sources, copies, originals)
             return f"Copied into {len(copies)} new objects. Change the values to adjust them; Undo to revert."
 
         def adjust(*_):
             if self.copy_run and assets.selection() == self.copy_run[0]:
-                self._run(lambda: run(self.copy_run[1]))
+                self._run(lambda: run(self.copy_run[1], self.copy_run[2]))
 
         for box in (count, scale, *move, *turn):
             box.valueChanged.connect(adjust)
-        instance.toggled.connect(adjust)
-        accumulate.toggled.connect(adjust)
+        for box in (instance, accumulate, spread):
+            box.toggled.connect(adjust)
+        space.currentTextChanged.connect(adjust)
+        spread.toggled.connect(lambda value: accumulate.setEnabled(not value))  # Spread always accumulates
+        accumulate.setEnabled(not spread.isChecked())
         self._section(form, "Copy and transform")
-        form.addRow("Copies", self._row(count, instance))
+        form.addRow("Copies", self._row(count, instance, spread))
+        form.addRow("Space", space)
         form.addRow("Move", self._row(*move))
         form.addRow("Rotate", self._row(*turn))
         form.addRow("Scale", self._row(scale, accumulate))
@@ -867,13 +899,13 @@ class Toolkit(W.QWidget):
             return True, "Fixed " + ", ".join(f"{count} {issue.lower()}" for issue, count in fixed.items()) + ". Undo to revert."
         return clicked is send, "Sent with known issues." if clicked is send else "Canceled."
 
-    def _goz_send(self):
+    def _goz_send(self, active=False):
         picked = cmds.ls(selection=True, objectsOnly=True, long=True) or []
         skipped = [n.rsplit("|", 1)[-1] for n in picked if not assets.shape_paths([n])]
         go, checked = self._review(self._paths())
         if not go:
             return checked
-        message = bridge.goz_send(self._paths(), **self._goz_options())
+        message = bridge.goz_send(self._paths(), active=active, **self._goz_options())
         message = (checked + " " if checked.startswith("Fixed") else "") + message
         return message + (". Skipped, not polygon meshes: " + ", ".join(skipped) if skipped else "")
 
@@ -887,7 +919,11 @@ class Toolkit(W.QWidget):
         self._section(form, "GoZ")
         form.addRow("Send", self._row(
             self._button("Mesh", self._goz_send, primary=True,
-                         tooltip="Send selected meshes. GoZ in ZBrush updates the same objects."),
+                         tooltip="Send selected meshes. A mesh sent before updates its subtool in the tool it is in; "
+                                 "if that tool was closed or deleted, ZBrush reopens its saved copy (use As New)."),
+            self._button("As New", lambda: self._goz_send(active=True),
+                         tooltip="Send selected meshes as new subtools into the tool open in ZBrush, ignoring where they were "
+                                 "before. Later Mesh sends update them there."),
             self._button("Faces", lambda: bridge.goz_send_piece(**self._goz_options()),
                          tooltip="Send selected faces as a piece. It returns as a new object.")))
         self.goz_checks = {}

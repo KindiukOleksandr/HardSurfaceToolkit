@@ -171,11 +171,33 @@ class GeometryTests(unittest.TestCase):
         shared = geometry.copy_transform([self.mesh(cube)], 1, (1, 0, 0), instance=True)
         self.assertEqual(cmds.listRelatives(shared[0], shapes=True, fullPath=True, allParents=False)[0].rsplit("|", 1)[-1],
                          self.mesh(cube).rsplit("|", 1)[-1])
-        same = geometry.copy_transform([self.mesh(cube)], 3, (0, 2, 0), (0, 90, 0), 1.0, "Origin", accumulate=False)
+        originals = geometry.copy_sources([self.mesh(cube)])
+        same = geometry.copy_transform([self.mesh(cube)], 3, (0, 2, 0), (0, 90, 0), 1.0, "Origin", accumulate=False,
+                                       originals=originals)
         for copy, expected in zip(same, ((0, 3, -5), (0, 5, -5), (0, 7, -5))):  # one 90 degree turn each, offset still steps
             self.check_vector(cmds.objectCenter(copy), expected)
+        self.check_vector(cmds.objectCenter(cube), (0, 1, -5))  # the source turns too: the row starts with it
+        again = geometry.copy_transform([self.mesh(cube)], 3, (0, 2, 0), (0, 90, 0), 1.0, "Origin", replace=same,
+                                        accumulate=False, originals=originals)  # live edit: no stacked turn
+        self.check_vector(cmds.objectCenter(cube), (0, 1, -5))
+        self.check_vector(cmds.objectCenter(again[0]), (0, 3, -5))
+        cmds.undo()
+        cmds.undo()
+        self.check_vector(cmds.objectCenter(cube), (5, 1, 0))  # Undo restores the source
         with self.assertRaises(ValueError):
             geometry.copy_transform([self.mesh(cube)], 0)
+        ring = geometry.copy_transform([self.mesh(cube)], 3, rotate=(0, 360, 0), pivot="Origin", spread_rotate=True,
+                                       accumulate=False)  # Spread: 4 objects on a closed ring, Accumulate ignored
+        for copy, expected in zip(ring, ((0, 1, -5), (-5, 1, 0), (0, 1, 5))):
+            self.check_vector(cmds.objectCenter(copy), expected)
+        self.assertEqual(geometry.spread((0, 90, 720), 3), [0, 30, 180])  # arc ends at 90; 2 turns still a ring
+        tilted = cmds.polyCube()[0]
+        cmds.rotate(0, 0, 90, tilted)  # local X points along world Y
+        along = geometry.copy_transform([self.mesh(tilted)], 2, (1, 0, 0), (10, 0, 0), space="Object")
+        self.check_vector(cmds.xform(along[1], query=True, worldSpace=True, translation=True), (0, 2, 0))
+        self.check_vector(cmds.xform(along[0], query=True, worldSpace=True, rotation=True), (10, 0, 90))  # turned about local X
+        with self.assertRaises(ValueError):
+            geometry.copy_transform([self.mesh(tilted)], 1, space="Local")
 
     def test_component_scope(self):
         """Selected components limit edge and face actions; whole objects stay whole; the selection is kept."""
@@ -249,13 +271,62 @@ class GeometryTests(unittest.TestCase):
         cmds.select(cylinder + ".f[12]", cube + ".e[0]", replace=True)  # n-gon cap and a zero edge in one Fix
         self.assertEqual(geometry.fix_issues(assets.selection(), geometry.FIXABLE), {"N-gons": 1, "Zero-length edges": 1})
 
+    def test_selection_frame(self):
+        """Pivot to Selection: center of the extents; Y the thin axis (loop direction, face normal); X the longest."""
+        bar = cmds.polyCube(width=10, height=1, depth=2)[0]
+        shape = self.mesh(bar)
+        side = [f for f in range(6) if om.MFnMesh(geometry._dag(shape)).getPolygonNormal(f).x > 0.99]
+        loop = cmds.polyListComponentConversion(f"{shape}.f[{side[0]}]", toEdge=True)
+        cmds.select(loop, replace=True)  # ring of edges around the bar's +X end
+        center, (x, y, z) = geometry.selection_frame()
+        self.check_vector(center, (5, 0, 0))
+        self.check_vector(y, (1, 0, 0))  # along the bar, pointing the world's way
+        self.check_vector(x, (0, 0, 1))  # longest side of the end: depth 2
+        cmds.select(f"{shape}.f[1]", replace=True)  # top face
+        center, (x, y, z) = geometry.selection_frame()
+        self.check_vector(center, (0, 0.5, 0))
+        self.check_vector(y, (0, 1, 0))  # normal side up
+        self.assertAlmostEqual(abs(x.x), 1, places=5)
+        cmds.select(f"{shape}.e[0]", replace=True)  # one straight edge
+        center, (x, y, z) = geometry.selection_frame()
+        self.assertAlmostEqual(abs(x * y) + abs(y * z) + abs(x * z), 0, places=5)
+        cmds.select(bar, replace=True)
+        with self.assertRaises(ValueError):
+            geometry.selection_frame()
+
+    def test_hard_crease_transfer(self):
+        """Creases to hard/soft and back, on whole meshes or within the selected edges."""
+        cube = self.mesh(cmds.polyCube()[0])
+        mesh = lambda: om.MFnMesh(geometry._dag(cube))
+        hard = lambda: {e for e in range(12) if not mesh().isEdgeSmooth(e)}
+        creased = lambda: {e for e, v in zip(*mesh().getCreaseEdges()) if v > 0}
+        cmds.polyCrease(cube + ".e[0:2]", value=10)
+        cmds.select(cube, replace=True)
+        self.assertEqual(geometry.hard_from_creases(assets.selection()), 3)
+        self.assertEqual(hard(), {0, 1, 2})
+        cmds.polySoftEdge(cube + ".e[5]", angle=0, constructionHistory=False)  # hard, not creased
+        cmds.select(cube, replace=True)  # polySoftEdge selects its edges
+        self.assertEqual(geometry.crease_from_hard(assets.selection(), 7), 4)
+        self.assertEqual(creased(), {0, 1, 2, 5})
+        cmds.polySoftEdge(cube + ".e[0:1]", angle=180, constructionHistory=False)
+        cmds.select(cube + ".e[0]", replace=True)  # scope: only edge 0 loses its crease
+        self.assertEqual(geometry.crease_from_hard(assets.selection(), 7), 0)
+        self.assertEqual(creased(), {1, 2, 5})
+        self.assertEqual(cmds.ls(selection=True), [cube.rsplit("|", 1)[0].lstrip("|") + ".e[0]"], "selection kept")
+        cmds.undo()
+        self.assertEqual(creased(), {0, 1, 2, 5})
+
     def test_smart_crease_hard_soft(self):
         """Smart keeps real corners and skips bevel and fillet segments; Uncrease and both actions honor the scope."""
         bends = lambda shape: {e: math.degrees(geometry._dag(shape) and om.MFnMesh(geometry._dag(shape)).getPolygonNormal(f[0]).angle(
             om.MFnMesh(geometry._dag(shape)).getPolygonNormal(f[1])))
             for e, f in ((i, cmds.polyInfo(f"{shape}.e[{i}]", edgeToFace=True)[0].split(":")[1].split()) for i in
                          range(cmds.polyEvaluate(shape, edge=True))) if len(f) == 2 for f in [list(map(int, f))]}
-        creased = lambda shape: {e for e, v in zip(*om.MFnMesh(geometry._dag(shape)).getCreaseEdges()) if v > 0}
+        def creased(shape):
+            try:
+                return {e for e, v in zip(*om.MFnMesh(geometry._dag(shape)).getCreaseEdges()) if v > 0}
+            except RuntimeError:  # all crease data removed
+                return set()
         box = cmds.polyCube(width=4, height=4, depth=4)[0]
         cmds.polyBevel3(f"{box}.e[0:3]", offset=0.4, segments=2, constructionHistory=False)  # front face rim
         shape = self.mesh(box)
@@ -278,6 +349,8 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(len(creased(tube)), 72)
         cmds.select(tube, plate, replace=True)
         self.assertEqual(geometry.uncrease(assets.selection()), 84)
+        for node in (tube, self.mesh(plate)):  # removed, not zeroed: GoZ sends zero entries to ZBrush as creases
+            self.assertRaises(RuntimeError, om.MFnMesh(geometry._dag(node)).getCreaseEdges)
         fresh = cmds.polyCube()[0]  # never creased: Maya has no crease data and raises on the query
         cmds.select(fresh, replace=True)
         self.assertEqual(geometry.uncrease(assets.selection()), 0)

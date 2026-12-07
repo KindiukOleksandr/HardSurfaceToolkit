@@ -363,7 +363,7 @@ def run():
             assert all(f.accessibleName() for f in model_page.findChildren(QtWidgets.QAbstractSpinBox))
             widget.resize(360, 720)
             app.processEvents()
-            assert model_page.verticalScrollBar().maximum() < 200, model_page.verticalScrollBar().maximum()  # was 324 with per-axis rows
+            assert model_page.verticalScrollBar().maximum() < 280, model_page.verticalScrollBar().maximum()  # was 324 with per-axis rows; +1 row Copy Space, +1 Components pivot (2026-12-07)
             # Wide docks flow cards into columns that hug their content; narrow docks keep one column.
             assert widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
             for size, columns in ((360, 1), (1000, 2), (1920, 4)):

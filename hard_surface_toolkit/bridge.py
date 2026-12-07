@@ -98,6 +98,7 @@ def _snapshot(shape, name):
     # Mirrored source (negative scale): baked world points turn the faces inside out; restore the winding.
     if source.dagPath().inclusiveMatrix().det4x4() < 0:
         cmds.polyNormal(transform, normalMode=0, userNormalMode=0, constructionHistory=False)
+    geometry.remove_creases(transform)  # zero entries (Maya crease tools, older Uncrease) reach ZBrush as creases
     return transform
 
 
@@ -315,6 +316,7 @@ GOZ_PLUGIN = GOZ_ROOT / "GoZApps" / "Maya" / "Maya{}" / "gozMaya.mll"
 GOZ_PORT = "127.0.0.1:5555"
 GOZ_MAP = "hst_goz_map.json"
 GOZ_PREFIX = "hst_"
+GOZ_MESH_PREFIX = "GoZMesh_"
 PIECE_SUFFIX = "_piece"
 MERGE_DISTANCE_CM = .001
 GOZ_LEFTOVERS = ("shadingEngine", "lambert", "blinn", "phong", "materialInfo", "objectSet")
@@ -437,6 +439,10 @@ def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, trian
         if triangulate:
             cmds.polyTriangulate(snapshot, constructionHistory=False)
         ngons = _ngons(snapshot)
+        # The .GoZ stores the shape name, ZBrush's key for the subtool. The copy's own name (polySurfaceShapeN) was
+        # shared by every mesh of one send and changed between sends, so ZBrush added duplicates (2026-12-07).
+        # Stable, unique per object, in ZBrush's own GoZMesh_<name> form.
+        cmds.rename(cmds.listRelatives(snapshot, shapes=True, fullPath=True)[0], GOZ_MESH_PREFIX + name)
         cmds.select(snapshot, replace=True)
         (project / (name + ".GoZ")).unlink(missing_ok=True)
         mel.eval('gozMaya -o "{}"'.format(str(project / name).replace("\\", "/")))
@@ -467,8 +473,10 @@ def _goz_source(entry):
     return source if source and cmds.objExists(source) else ""
 
 
-def goz_send(paths, launch=True, merge=False, triangulate=False):
-    """Send whole meshes. The ZBrush GoZ button returns them into the same objects."""
+def goz_send(paths, launch=True, merge=False, triangulate=False, active=False):
+    """Send whole meshes. The ZBrush GoZ button returns them into the same objects. active: drop each mesh's
+    ZBrush tool link, so it lands as a new subtool in the tool open in ZBrush; otherwise a known mesh follows its
+    link and updates its subtool there, and ZBrush reopens that tool's saved .ztl when the tool is closed."""
     shapes = [_shape(p) for p in paths]
     if not shapes:
         raise ValueError("Select at least one mesh")
@@ -483,7 +491,8 @@ def goz_send(paths, launch=True, merge=False, triangulate=False):
                 name = _goz_name(shape, taken)
                 step(f"GoZ: sending {name} ({index}/{len(shapes)})")
                 asset_id = _get(shape, ID_ATTR)
-                ngons += _goz_export(shape, name, project, fresh=not asset_id or known.get(name, {}).get("id") != asset_id,
+                fresh = active or not asset_id or known.get(name, {}).get("id") != asset_id
+                ngons += _goz_export(shape, name, project, fresh=fresh,
                                      merge=merge, triangulate=triangulate)
                 entries[name] = _goz_entry("mesh", shape, project / (name + ".GoZ"))
     finally:
