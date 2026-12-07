@@ -17,7 +17,8 @@ from maya import cmds
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hard_surface_toolkit import assets, bridge, geometry
-from hard_surface_toolkit.theme import BODY_PX, CARD_PAD, COLORS, FONT_FAMILY, ICONS, TAB_HEIGHT, LADDER_PX, LADDER_ROW, SECONDARY_PX
+from hard_surface_toolkit.theme import BODY_PX, CARD_PAD, COLORS, FONT_FAMILY, ICONS, TAB_HEIGHT, LADDER_PAD, LADDER_PX, LADDER_ROW, LADDER_VALUE_PAD, SECONDARY_PX
+from hard_surface_toolkit.ladder import steps as ladder_steps
 from hard_surface_toolkit.ui import Toolkit
 
 
@@ -283,13 +284,25 @@ def run():
                     kind, point, point, button, middle, QtCore.Qt.KeyboardModifier.NoModifier))
 
             mouse(events.MouseButtonPress, 100, 100)
-            still = widget.ladder.popup.geometry()
+            still = widget.ladder.popup.size()
+            field_y = turn_x.mapToGlobal(turn_x.rect().center()).y()
+
+            def current_row_y():  # the step being used must sit on the field's row, wherever the step moved
+                label = next(l for l in widget.ladder.labels if l.property("current"))
+                return label.mapToGlobal(label.rect().center()).y()
             assert widget.ladder.popup.isVisible() and [l.text().split()[0] for l in widget.ladder.labels] == ["100", "10", "1", "0.1"]
+            assert abs(current_row_y() - field_y) <= 1, (current_row_y(), field_y)
+            assert abs(widget.ladder.popup.geometry().center().x() - 100) <= 1  # centered on the pressed point (global 100)
+            limited = QtWidgets.QDoubleSpinBox(minimum=0, maximum=10, decimals=1)
+            assert ladder_steps(limited) == [10, 1, 0.1], ladder_steps(limited)
+            value_end = max(l.fontMetrics().horizontalAdvance(l.text()) for l in widget.ladder.labels) + 2 * LADDER_PAD
+            assert widget.ladder.popup.width() - value_end >= LADDER_VALUE_PAD, (widget.ladder.popup.width(), value_end)
             mouse(events.MouseMove, 100 + LADDER_PX * 5, 100, none)
             assert turn_x.value() == 5, turn_x.value()
             mouse(events.MouseMove, 100 + LADDER_PX * 5, 100 - LADDER_ROW, none)
             mouse(events.MouseMove, 100 + LADDER_PX * 7, 100 - LADDER_ROW, none)
-            assert widget.ladder.popup.geometry() == still, (widget.ladder.popup.geometry(), still)  # ladder never resizes
+            assert widget.ladder.popup.size() == still, (widget.ladder.popup.size(), still)  # ladder never resizes
+            assert abs(current_row_y() - field_y) <= 1, "current step left the field row after a step change"
             mouse(events.MouseButtonRelease, 100 + LADDER_PX * 7, 100 - LADDER_ROW)
             assert turn_x.value() == 25 and not widget.ladder.popup.isVisible(), turn_x.value()
             # Unreal-style reset arrow: shown only while a field in its row differs from the default.

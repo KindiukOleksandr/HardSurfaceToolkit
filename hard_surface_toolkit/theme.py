@@ -27,6 +27,7 @@ LADDER_ROW = 24        # height of one value ladder step; vertical drag of this 
 LADDER_PX = 8          # horizontal drag per ladder step change of the value
 LADDER_STEPS = (100, 10, 1, 0.1, 0.01, 0.001)
 LADDER_PAD = 12         # horizontal text inset of a ladder step
+LADDER_VALUE_PAD = 12   # extra room right of the ladder value (owner: value sat on the edge)
 TAB_INSET = 3          # track color ring around the selected tab thumb
 TAB_HEIGHT = 34        # tab bar pill height, taller than controls so the page switch reads as primary navigation
 TAB_PILL = TAB_HEIGHT // 2

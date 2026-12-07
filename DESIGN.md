@@ -9,7 +9,7 @@ Compact Maya utility in a calm dark product style (decided 2026-12-07 from the o
 | Control (pill radius 14) / table row | 28 / 26 px |
 | Card radius / padding | 14 px / 8 px sides and bottom, 4 px top |
 | Card header / reset arrow | 24 / 20 px |
-| Value ladder row / drag per step | 24 / 8 px |
+| Value ladder row / drag per step / value room | 24 / 8 / 12 px (`LADDER_VALUE_PAD`); centered on the press, current step on the field row (decided 2026-12-07, owner) |
 | Table and list radius | 10 px |
 | Card column min / max / page cap | 400 / 560 / 1600 px |
 | Initial dock | 720 × 520 px |

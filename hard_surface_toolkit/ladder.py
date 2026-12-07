@@ -4,16 +4,19 @@ unfocused number field or list scrolls the page instead of changing the value.""
 
 from PySide6 import QtCore as Q, QtGui as G, QtWidgets as W
 
-from .theme import LADDER_PAD, LADDER_PX, LADDER_ROW, LADDER_STEPS
+from .theme import LADDER_PAD, LADDER_PX, LADDER_ROW, LADDER_STEPS, LADDER_VALUE_PAD
 
 _MIDDLE = Q.Qt.MouseButton.MiddleButton
 _MOUSE = (Q.QEvent.Type.MouseButtonPress, Q.QEvent.Type.MouseMove, Q.QEvent.Type.MouseButtonRelease, Q.QEvent.Type.Wheel)
 
 
 def steps(box):
-    """Steps offered for a spin box: LADDER_STEPS down to its last decimal, largest first."""
+    """Steps offered for a spin box: LADDER_STEPS down to its last decimal, largest first, without steps wider
+    than the field's whole range (a 100 step on a 0-10 field only hits the limits)."""
     decimals = box.decimals() if isinstance(box, W.QDoubleSpinBox) else 0
-    return [step for step in LADDER_STEPS if step >= 10 ** -decimals - 1e-12]
+    offered = [step for step in LADDER_STEPS if step >= 10 ** -decimals - 1e-12]
+    fitting = [step for step in offered if step <= box.maximum() - box.minimum()]
+    return fitting or offered[-1:]
 
 
 class ValueLadder(Q.QObject):
@@ -94,16 +97,21 @@ class ValueLadder(Q.QObject):
             self.labels.append(label)
         self.popup.setFixedWidth(self._width(box))
         self.popup.adjustSize()
-        # The starting step sits under the cursor, the popup just left of it.
-        self.popup.move(point.x() - self.popup.width() - LADDER_ROW // 2, point.y() - LADDER_ROW * self.index - LADDER_ROW // 2)
+        # Centered on the pressed point, the current step always on the field's own row (where the number changes).
+        self.center_x, self.field_y = point.x(), box.mapToGlobal(box.rect().center()).y()
+        self._place()
         self._paint()
         self.popup.show()
+
+    def _place(self):
+        self.popup.move(self.center_x - self.popup.width() // 2, self.field_y - LADDER_ROW * self.index - LADDER_ROW // 2)
 
     def _drag(self, point):
         index = max(0, min(len(self.steps) - 1, self.first_index + round((point.y() - self.top) / LADDER_ROW)))
         if index != self.index:
             # A new step rebases the drag so the value does not jump.
             self.index, self.base_x, self.base_value = index, point.x(), self.box.value()
+            self._place()
         self.box.setValue(self.base_value + int((point.x() - self.base_x) / LADDER_PX) * self.steps[self.index])
         self._paint()
 
@@ -117,11 +125,11 @@ class ValueLadder(Q.QObject):
                 label.style().polish(label)
 
     def _width(self, box):
-        """Fixed popup width (Houdini keeps its ladder still): widest step label with the widest value the field
-        can show, in the bold current-row font, plus the row insets and the 1 px frame."""
+        """Fixed popup width: widest step label with the widest value the field can show (its limits), in the bold
+        current-row font, plus the row insets, LADDER_VALUE_PAD of room right of the value and the 1 px frame."""
         font = G.QFont(self.labels[0].font())
         font.setWeight(G.QFont.Weight.DemiBold)
         metrics = G.QFontMetrics(font)
         values = [f"{box.prefix()}{box.textFromValue(v)}{box.suffix()}" for v in (box.minimum(), box.maximum())]
         widest = max(metrics.horizontalAdvance(f"{step:g}   {value}") for step in self.steps for value in values)
-        return widest + 2 * LADDER_PAD + 2
+        return widest + 2 * LADDER_PAD + LADDER_VALUE_PAD + 2
