@@ -629,7 +629,10 @@ def uncrease(paths):
     ensure_local(meshes, "Uncrease")
     cleared = []
     for path, scope in _scoped(meshes, "e").items():
-        ids, values = om.MFnMesh(_dag(path)).getCreaseEdges()
+        try:
+            ids, values = om.MFnMesh(_dag(path)).getCreaseEdges()
+        except RuntimeError:  # a mesh that was never creased has no crease data: Maya raises kFailure
+            continue
         allowed = None if scope is None else set(scope)
         creased = [edge for edge, value in zip(ids, values) if value > 0 and (allowed is None or edge in allowed)]
         if creased:
@@ -638,6 +641,20 @@ def uncrease(paths):
         for path, creased in cleared:
             cmds.polyCrease(_components(path, "e", creased), value=0)
     return sum(len(creased) for _, creased in cleared)
+
+
+def crease_selected(paths, level=CREASE_LEVEL_RANGE[1]):
+    """Crease the selected edges (faces and vertices convert to edges) at level whatever their angle; a whole
+    selected mesh gets every edge. Returns the creased edge count."""
+    meshes = _mesh_paths(paths)
+    ensure_local(meshes, "Crease")
+    chosen = [(path, list(range(om.MFnMesh(_dag(path)).numEdges)) if scope is None else scope)
+              for path, scope in _scoped(meshes, "e").items()]
+    with undo("Crease"), kept_selection():  # polyCrease selects its edges
+        for path, edges in chosen:
+            if edges:
+                cmds.polyCrease(_components(path, "e", edges), value=level)
+    return sum(len(edges) for _, edges in chosen)
 
 
 def smart_hard_soft(paths, angle):

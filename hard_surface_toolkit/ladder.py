@@ -24,7 +24,9 @@ class ValueLadder(Q.QObject):
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.popup = W.QFrame(None, Q.Qt.WindowType.ToolTip | Q.Qt.WindowType.FramelessWindowHint)
+        # Input-transparent at OS level: the popup sits under the cursor and must not take the drag.
+        self.popup = W.QFrame(None, Q.Qt.WindowType.ToolTip | Q.Qt.WindowType.FramelessWindowHint
+                              | Q.Qt.WindowType.WindowTransparentForInput)
         self.popup.setObjectName("hstLadder")
         self.popup.setAttribute(Q.Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.popup.setAttribute(Q.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -97,7 +99,8 @@ class ValueLadder(Q.QObject):
             self.labels.append(label)
         self.popup.setFixedWidth(self._width(box))
         self.popup.adjustSize()
-        # Centered on the pressed point, the current step always on the field's own row (where the number changes).
+        # Centered on the pressed point, the starting step on the field's own row; the popup then stays still so the
+        # rows stay under the cursor while it picks a step (a sliding popup ran away from the cursor).
         self.center_x, self.field_y = point.x(), box.mapToGlobal(box.rect().center()).y()
         self._place()
         self._paint()
@@ -111,7 +114,6 @@ class ValueLadder(Q.QObject):
         if index != self.index:
             # A new step rebases the drag so the value does not jump.
             self.index, self.base_x, self.base_value = index, point.x(), self.box.value()
-            self._place()
         self.box.setValue(self.base_value + int((point.x() - self.base_x) / LADDER_PX) * self.steps[self.index])
         self._paint()
 

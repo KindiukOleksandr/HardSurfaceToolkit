@@ -586,15 +586,18 @@ class Toolkit(W.QWidget):
         self._section(form, "Subdivision")
         crease = lambda smart: (f"Creased {geometry.crease_by_angle(self._paths(), crease_angle.value(), crease_level.value(), smart)} "
                                 "edges. Undo to revert.")
-        form.addRow("Crease angle", crease_angle)
+        form.addRow("Sharpness", crease_level)
         form.addRow("Crease", self._row(
+            self._button("Crease", lambda: f"Creased {geometry.crease_selected(self._paths(), crease_level.value())} edges. Undo to revert.",
+                         tooltip="Crease the selected edges at Sharpness, whatever their angle; a whole selected mesh gets every edge."),
+            self._button("Uncrease", lambda: f"Cleared {geometry.uncrease(self._paths())} creased edges. Undo to revert.",
+                         tooltip="Clear creases on the selected components, or on whole selected meshes.")))
+        form.addRow("Crease angle", crease_angle)
+        form.addRow("Auto crease", self._row(
             self._button("Smart", lambda: crease(True), tooltip="Crease hard-surface corners sharper than the angle, skipping "
                          "bevel and fillet segments; clear the rest. Selected components, or whole selected meshes."),
             self._button("By Angle", lambda: crease(False), tooltip="Crease every edge sharper than the angle and clear the rest. "
-                         "Selected components, or whole selected meshes."),
-            self._button("Uncrease", lambda: f"Cleared {geometry.uncrease(self._paths())} creased edges. Undo to revert.",
-                         tooltip="Clear creases on the selected components, or on whole selected meshes.")))
-        form.addRow("Sharpness", crease_level)
+                         "Selected components, or whole selected meshes.")))
         form.addRow("Smooth level", smooth_level)
         form.addRow("Smooth", self._row(self._button(
             "Preview", lambda: "Smooth preview " + ("on" if geometry.smooth_preview(self._paths(), smooth_level.value()) else "off"),

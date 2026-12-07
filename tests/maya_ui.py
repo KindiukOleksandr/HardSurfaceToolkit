@@ -284,7 +284,7 @@ def run():
                     kind, point, point, button, middle, QtCore.Qt.KeyboardModifier.NoModifier))
 
             mouse(events.MouseButtonPress, 100, 100)
-            still = widget.ladder.popup.size()
+            still, start_pos = widget.ladder.popup.size(), widget.ladder.popup.pos()
             field_y = turn_x.mapToGlobal(turn_x.rect().center()).y()
 
             def current_row_y():  # the step being used must sit on the field's row, wherever the step moved
@@ -302,7 +302,8 @@ def run():
             mouse(events.MouseMove, 100 + LADDER_PX * 5, 100 - LADDER_ROW, none)
             mouse(events.MouseMove, 100 + LADDER_PX * 7, 100 - LADDER_ROW, none)
             assert widget.ladder.popup.size() == still, (widget.ladder.popup.size(), still)  # ladder never resizes
-            assert abs(current_row_y() - field_y) <= 1, "current step left the field row after a step change"
+            assert widget.ladder.popup.pos() == start_pos, "the ladder must stay still while a step is picked"
+            assert widget.ladder.popup.windowFlags() & QtCore.Qt.WindowType.WindowTransparentForInput
             mouse(events.MouseButtonRelease, 100 + LADDER_PX * 7, 100 - LADDER_ROW)
             assert turn_x.value() == 25 and not widget.ladder.popup.isVisible(), turn_x.value()
             # Unreal-style reset arrow: shown only while a field in its row differs from the default.

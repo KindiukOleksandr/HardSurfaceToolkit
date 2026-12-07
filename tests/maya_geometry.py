@@ -278,6 +278,15 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(len(creased(tube)), 72)
         cmds.select(tube, plate, replace=True)
         self.assertEqual(geometry.uncrease(assets.selection()), 84)
+        fresh = cmds.polyCube()[0]  # never creased: Maya has no crease data and raises on the query
+        cmds.select(fresh, replace=True)
+        self.assertEqual(geometry.uncrease(assets.selection()), 0)
+        cmds.select(f"{fresh}.e[0:1]", replace=True)
+        self.assertEqual(geometry.crease_selected(assets.selection(), 7), 2)
+        self.assertEqual(sorted(zip(*om.MFnMesh(geometry._dag(self.mesh(fresh))).getCreaseEdges()))[:2], [(0, 7.0), (1, 7.0)])
+        self.assertEqual(cmds.ls(selection=True, flatten=True), [f"{fresh}.e[0]", f"{fresh}.e[1]"], "selection kept")
+        cmds.select(fresh, replace=True)
+        self.assertEqual(geometry.crease_selected(assets.selection(), 10), 12, "whole object: every edge")
         self.assertEqual(creased(tube), set())
         cmds.select(f"{tube}.f[0]", replace=True)  # one side face: its two rim edges, two seams
         self.assertEqual(geometry.crease_by_angle(assets.selection(), 1, 10, smart=True), 2)
