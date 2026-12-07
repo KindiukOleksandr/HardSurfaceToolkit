@@ -1,8 +1,12 @@
 """Deterministic Qt / Maya asset panel smoke test. Run in mayapy."""
 
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+
+# Offscreen Qt has no fonts unless pointed at them; real glyph widths make the tab and row fit checks meaningful.
+os.environ.setdefault("QT_QPA_FONTDIR", str(Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"))
 
 import maya.standalone
 from PySide6 import QtCore, QtWidgets, QtTest
@@ -124,6 +128,7 @@ def run():
                     content = widget.tabs.currentWidget()
                     assert content.height() > 150
                     assert content.width() <= widget.width()
+                    assert widget.tabs.tabBar().sizeHint().width() <= widget.tabs.width(), (width, "tabs scroll")
                     if tab == 0:
                         rects = [QtCore.QRect(button.mapTo(content, QtCore.QPoint()), button.size())
                                  for button in page.quick_actions]
@@ -133,7 +138,7 @@ def run():
                         assert content.horizontalScrollBar().maximum() == 0, (
                             width, height, tab, content.horizontalScrollBar().maximum(),
                             content.widget().minimumSizeHint().width())
-            widget.tabs.setCurrentIndex(1)
+            widget.tabs.setCurrentIndex(3)
             app.processEvents()
             widget.measure_input.setText("2 1/2")
             assert widget.measure_result.text() == "6.350"
@@ -150,7 +155,7 @@ def run():
             QtTest.QTest.mouseClick(widget.measure_result, QtCore.Qt.MouseButton.LeftButton)
             assert app.clipboard().text() == "6.35"
             cmds.select(cube)
-            widget.tabs.setCurrentIndex(1)
+            widget.tabs.setCurrentIndex(3)
             page._tick()
             widget._refresh_size()
             assert widget.size_result.text() == "1.00 × 1.00 × 1.00 cm", widget.size_result.text()
@@ -165,7 +170,7 @@ def run():
             page._tick()
             widget._refresh_size()
             assert not widget.size_result.isEnabled()
-            widget.tabs.setCurrentIndex(2)
+            widget.tabs.setCurrentIndex(1)
             assert not widget.matrix_callbacks, "live size callbacks must stop outside Measure"
             cmds.select(cube + ".e[0:1]")
             widget.bevel_width.setValue(0.05)
@@ -185,12 +190,10 @@ def run():
             assert widget.issues.item(widget.issues.rowCount() - 1, 0).text() == "Open borders"
             widget.issues.cellClicked.emit(widget.issues.rowCount() - 1, 0)
             assert ".e[" in cmds.ls(selection=True)[0] and widget.status.text().startswith("Selected"), widget.status.text()
-            # Check offers Fix for n-gons; the fix lands on the scene mesh.
+            # Topology Fix turns n-gons into quads on the scene mesh.
             capped = cmds.polyCylinder(subdivisionsAxis=12)[0]
             cmds.select(capped)
-            QtCore.QTimer.singleShot(0, lambda: next(b for b in QtWidgets.QApplication.activeModalWidget().findChildren(
-                QtWidgets.QPushButton) if b.text() == "Fix").click())
-            widget._run(widget._check_send)
+            next(b for b in widget.tabs.currentWidget().findChildren(QtWidgets.QPushButton) if b.text() == "Fix").click()
             assert widget.status.text().startswith("Fixed 2 n-gons") and cmds.polyEvaluate(capped, face=True) == 22, widget.status.text()
             assert widget.issues.item(0, 0).text() == "No issues found"
             # Copy and Transform: a value change rebuilds the last copies while the source stays selected.
@@ -209,13 +212,25 @@ def run():
             cmds.select(clear=True)
             copies_box.setValue(2)
             assert meshes() == before + 5, "copies rebuilt without their source selected"
+            widget.resize(360, 480)
+            app.processEvents()
+            for vector in model_page.findChildren(QtWidgets.QDoubleSpinBox, "hstVector"):
+                text = vector.textFromValue(-360.0 if vector.suffix() else -99.99)  # typical step, full rotation
+                assert vector.lineEdit().width() >= vector.fontMetrics().horizontalAdvance(text), (text, vector.lineEdit().width())
+            # Fit size lives in Arrange and accepts a unit suffix.
+            fitted = cmds.polyCube(name="fitted")[0]
+            cmds.select(fitted)
+            widget.fit_target.setText("25 mm")
+            next(b for b in model_page.findChildren(QtWidgets.QPushButton) if b.text() == "Fit").click()
+            box = cmds.exactWorldBoundingBox(fitted)
+            assert abs(box[3] - box[0] - 2.5) < 1e-6, (widget.status.text(), box)
             hand = QtCore.Qt.CursorShape.PointingHandCursor
             assert all(b.cursor().shape() == hand for b in widget.findChildren(QtWidgets.QAbstractButton) if b.window() is widget)
             assert widget.tabs.tabBar().cursor().shape() == hand
             sheet = widget.styleSheet()
             for state in ("QPushButton:hover", "QPushButton:pressed", "QPushButton:focus", "QPushButton:disabled",
                           "QLineEdit:disabled", "QComboBox:on", "QCheckBox:disabled", "QCheckBox::indicator:checked",
-                          "QTabBar::tab:selected", "QTabBar::tab:focus", "QTableView::item:hover", "QToolButton#hstSection:focus"):
+                          "QTabBar::tab:selected", "QTabBar::tab:selected:focus", "QTableView::item:hover", "QToolButton#hstSection:focus"):
                 assert state in sheet, state
             body, section = widget.sections[0]
             section.click()
@@ -227,7 +242,7 @@ def run():
             reopened.deleteLater()
             section.click()
             assert not body.isHidden()
-            widget.tabs.setCurrentIndex(3)
+            widget.tabs.setCurrentIndex(4)
             bridge_page = widget.tabs.currentWidget()
             folder_field = next(f for f in bridge_page.findChildren(QtWidgets.QLineEdit)
                                 if f.placeholderText() == "Exchange folder")

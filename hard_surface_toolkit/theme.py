@@ -16,6 +16,7 @@ CARD_PAD = 12
 FIELD_RADIUS = 10      # tables and lists
 INDICATOR = 16         # checkbox box
 VECTOR_FIELD = 64      # minimum width of one XYZ spin box
+TAB_INSET = 3          # track color ring around the selected tab thumb
 ROW_HEIGHT = 28
 MIN_WIDTH = 360
 DOCK_WIDTH = 720
@@ -68,12 +69,15 @@ def stylesheet():
     QTabWidget::tab-bar {{ alignment: center; }}
     QTabBar {{ background: {c['canvas']}; }}
     QTabBar::tab {{
-        min-height: {CONTROL}px; padding: 0 {GAP * 2}px; margin: {GAP}px {SMALL_GAP // 2}px {SMALL_GAP}px;
-        background: {c['surface']}; color: {c['muted']}; border: 0; border-radius: {PILL}px;
+        min-height: {CONTROL - 2 * TAB_INSET}px; padding: 0 {GAP}px; margin: {GAP}px 0 {SMALL_GAP}px;
+        background: {c['surface']}; color: {c['muted']}; border: {TAB_INSET}px solid {c['surface']}; border-radius: 0;
     }}
-    QTabBar::tab:selected {{ background: {c['tab_selected']}; color: {c['tab_selected_text']}; font-weight: 600; }}
-    QTabBar::tab:hover:!selected {{ background: {c['hover']}; color: {c['text']}; }}
-    QTabBar::tab:focus {{ border: 2px solid {c['accent']}; }}
+    QTabBar::tab:first {{ border-top-left-radius: {PILL}px; border-bottom-left-radius: {PILL}px; }}
+    QTabBar::tab:last {{ border-top-right-radius: {PILL}px; border-bottom-right-radius: {PILL}px; }}
+    QTabBar::tab:selected {{ background: {c['tab_selected']}; color: {c['tab_selected_text']}; font-weight: 600;
+        border-radius: {PILL}px; }}
+    QTabBar::tab:hover:!selected {{ color: {c['text']}; }}
+    QTabBar::tab:selected:focus {{ border-color: {c['accent']}; }}
     QTabBar QToolButton {{ background: {c['canvas']}; border: 0; }}
     QPushButton, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
         min-height: {CONTROL}px; border: 1px solid transparent;
@@ -83,6 +87,7 @@ def stylesheet():
     QFrame#hstCard QPushButton, QFrame#hstCard QLineEdit, QFrame#hstCard QComboBox,
     QFrame#hstCard QSpinBox, QFrame#hstCard QDoubleSpinBox {{ background: {c['control']}; }}
     QComboBox, QSpinBox, QDoubleSpinBox {{ padding-right: {GAP * 3}px; }}
+    QDoubleSpinBox#hstVector {{ padding: 0 {GAP}px; }}
     QComboBox::drop-down {{ border: 0; width: {GAP * 3}px; }}
     QComboBox::down-arrow, QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
         image: url({ICONS}/chevron_down.svg); width: {ARROW}px; height: {ARROW}px; }}

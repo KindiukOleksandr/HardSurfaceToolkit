@@ -37,6 +37,7 @@ class Toolkit(W.QWidget):
         self.settings = settings or Q.QSettings(str(preferences), Q.QSettings.Format.IniFormat)
         self.setStyleSheet(stylesheet())
         self.sections = []
+        self.section_defaults = {}
         self.card_stacks = []
         self.matrix_callbacks = []
         self.bevel_node = None
@@ -49,8 +50,9 @@ class Toolkit(W.QWidget):
         self.tabs = W.QTabWidget()
         self.assets = AssetsPage(self.settings, self._asset_menu, self._quick_action)
         self.tabs.addTab(self.assets, "Assets")
-        self.tabs.addTab(self._measure(), "Measure")
         self.tabs.addTab(self._model(), "Model")
+        self.tabs.addTab(self._arrange(), "Arrange")
+        self.tabs.addTab(self._measure(), "Measure")
         self.tabs.addTab(self._bridge(), "Bridge")
         index = self.settings.value("tab", 0, type=int)
         self.tabs.setCurrentIndex(max(0, min(index, self.tabs.count() - 1)))
@@ -58,6 +60,7 @@ class Toolkit(W.QWidget):
         self.tabs.currentChanged.connect(lambda *_: self._live_selection())
         self.assets.context_changed.connect(lambda *_: self._live_selection())
         self.assets.context_changed.connect(lambda *_: self._sync_bevel_unit())
+        self.assets.context_changed.connect(lambda *_: self._sync_fit_unit())
         self.assets.geometry_changed.connect(lambda: self._measuring() and self.live_timer.start())
         layout.addWidget(self.tabs, 1)
         self.status = W.QLineEdit(readOnly=True, placeholderText="No actions yet")
@@ -124,8 +127,9 @@ class Toolkit(W.QWidget):
         scroll.setWidget(shell)
         return scroll, form
 
-    def _section(self, form, title):
-        """Collapsible card; it owns the rows added until the next section."""
+    def _section(self, form, title, collapsed=False):
+        """Collapsible card; it owns the rows added until the next section. collapsed: first-run state."""
+        self.section_defaults[title] = collapsed
         button = W.QToolButton(text=title, checkable=True, checked=True)
         button.setObjectName("hstSection")
         button.setToolButtonStyle(Q.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -140,7 +144,7 @@ class Toolkit(W.QWidget):
                 self.settings.setValue(f"collapsed/{button.text()}", not expanded)
 
             button.toggled.connect(show)
-            button.setChecked(not self.settings.value(f"collapsed/{button.text()}", False, type=bool))
+            button.setChecked(not self.settings.value(f"collapsed/{button.text()}", self.section_defaults[button.text()], type=bool))
             show(button.isChecked())
 
     def _button(self, label, operation, *, primary=False, tooltip=""):
@@ -418,26 +422,6 @@ class Toolkit(W.QWidget):
                            ("Angle", "Angle between two selected edges.")))):
             form.addRow(label, self._row(*(self._button(name, lambda item=name: world_measure(item), tooltip=tip)
                                           for name, tip in buttons)))
-        axis = self._combo(AXES, "fitAxis")
-        target = W.QLineEdit()
-        target.setMinimumWidth(0)
-        target.setAccessibleName("Target length")
-
-        def target_unit(unit):
-            target.setPlaceholderText(f"Length, {unit}")
-
-        target_unit(self.measure_to.currentText())
-        self.measure_to.currentTextChanged.connect(target_unit)
-
-        def fit():
-            unit = self.measure_to.currentText()
-            value = units.from_centimeters(units.parse_length(target.text(), unit), unit)
-            factor = geometry.fit_size(self._paths(), axis.currentText(), value, unit)
-            return f"Scaled by {self._format(factor)}. Undo to revert."
-
-        self._section(form, "Scale proportionally")
-        form.addRow("Target", self._row(axis, target, self._button(
-            "Fit", fit, tooltip="Use the To unit and scale along all axes by the same factor.")))
         self.measure_page = page
         return page
 
@@ -481,6 +465,7 @@ class Toolkit(W.QWidget):
         return f"{number:.{self.precision.value()}f}"
 
     def _model(self):
+        """Everything that changes the mesh shape: edges, subdivision, topology, normals."""
         page, form = self._form()
         profile = self._combo(tuple(geometry.BEVEL_PROFILES), "bevelProfile", "Soft")
         profile.setToolTip("Preset for segments and depth.")
@@ -514,6 +499,34 @@ class Toolkit(W.QWidget):
         profile.currentTextChanged.connect(pick_profile)
         for box in (self.bevel_width, self.bevel_segments, self.bevel_depth):
             box.valueChanged.connect(adjust)
+        self._section(form, "Edges")
+        form.addRow("Bevel", self._row(profile, self._button(
+            "Bevel", bevel, primary=True, tooltip="Bevel the selected edges. Later edits adjust this bevel while its mesh is selected.")))
+        form.addRow("Width", self.bevel_width)
+        form.addRow("Segments", self.bevel_segments)
+        form.addRow("Depth", self.bevel_depth)
+
+        crease_angle = self._number("creaseAngle", 30.0, *geometry.CREASE_ANGLE_RANGE, decimals=0)
+        crease_angle.setSuffix("°")
+        crease_angle.setToolTip("Edges whose faces meet sharper than this angle get creased.")
+        crease_level = self._number("creaseLevel", geometry.CREASE_LEVEL_RANGE[1], *geometry.CREASE_LEVEL_RANGE, decimals=1)
+        crease_level.setToolTip("Crease strength: how many subdivision levels the edge stays sharp. 10 is fully sharp.")
+        smooth_level = W.QSpinBox(minimum=geometry.SMOOTH_LEVEL_RANGE[0], maximum=geometry.SMOOTH_LEVEL_RANGE[1])
+        smooth_level.setValue(self.settings.value("smoothLevel", 2, type=int))
+        smooth_level.valueChanged.connect(lambda value: self.settings.setValue("smoothLevel", value))
+        smooth_level.setToolTip("Subdivision level for preview and Apply.")
+        self._section(form, "Subdivision")
+        form.addRow("Crease angle", self._row(crease_angle, self._button(
+            "Crease", lambda: f"Creased {geometry.crease_by_angle(self._paths(), crease_angle.value(), crease_level.value())} edges",
+            tooltip="Crease sharp edges by angle and clear the rest, so Smooth keeps hard-surface shapes.")))
+        form.addRow("Sharpness", crease_level)
+        form.addRow("Smooth level", smooth_level)
+        form.addRow("Smooth", self._row(self._button(
+            "Preview", lambda: "Smooth preview " + ("on" if geometry.smooth_preview(self._paths(), smooth_level.value()) else "off"),
+            tooltip="Toggle smooth mesh preview (key 3) on the selected meshes."), self._button(
+            "Apply", lambda: f"Smoothed {geometry.smooth(self._paths(), smooth_level.value())} meshes. Undo to revert.",
+            tooltip="Subdivide with OpenSubdiv, keeping creases.")))
+
         self.issues = W.QTableWidget(1, 3)
         self.issues.setHorizontalHeaderLabels(("Issue", "Severity", "Count"))
         self.issues.setAccessibleName("Topology issues")
@@ -529,64 +542,83 @@ class Toolkit(W.QWidget):
         self.issue_components = []
         self._show_issues(None)
         self.issues.cellClicked.connect(lambda row, _: self._run(lambda: self._select_issue(row)))
-        axis = self._combo(AXES, "modelAxis")
-        mode = self._combo(("center", "min", "max"), "alignMode")
-        pivot = self._combo(("center", "min", "max", "origin"), "pivotMode")
-        name = W.QLineEdit(placeholderText="Base name")
-        self._section(form, "Geometry")
-        form.addRow("Bevel edges", self._row(profile, self._button(
-            "Bevel", bevel, primary=True, tooltip="Bevel the selected edges. Later edits adjust this bevel while its mesh is selected.")))
-        form.addRow("Width", self.bevel_width)
-        form.addRow("Segments", self.bevel_segments)
-        form.addRow("Depth", self.bevel_depth)
-        crease_angle = self._number("creaseAngle", 30.0, *geometry.CREASE_ANGLE_RANGE, decimals=0)
-        crease_angle.setSuffix("°")
-        crease_angle.setToolTip("Edges whose faces meet sharper than this angle get creased.")
-        crease_level = self._number("creaseLevel", geometry.CREASE_LEVEL_RANGE[1], *geometry.CREASE_LEVEL_RANGE, decimals=1)
-        crease_level.setToolTip("Crease strength: how many subdivision levels the edge stays sharp. 10 is fully sharp.")
-        smooth_level = W.QSpinBox(minimum=geometry.SMOOTH_LEVEL_RANGE[0], maximum=geometry.SMOOTH_LEVEL_RANGE[1])
-        smooth_level.setValue(self.settings.value("smoothLevel", 2, type=int))
-        smooth_level.valueChanged.connect(lambda value: self.settings.setValue("smoothLevel", value))
-        smooth_level.setToolTip("Subdivision level for preview and Apply.")
-        form.addRow("Crease", self._row(crease_angle, self._button(
-            "Crease", lambda: f"Creased {geometry.crease_by_angle(self._paths(), crease_angle.value(), crease_level.value())} edges",
-            tooltip="Crease sharp edges by angle and clear the rest, so Smooth keeps hard-surface shapes.")))
-        form.addRow("Sharpness", crease_level)
-        form.addRow("Smooth level", smooth_level)
-        form.addRow("Smooth", self._row(self._button(
-            "Preview", lambda: "Smooth preview " + ("on" if geometry.smooth_preview(self._paths(), smooth_level.value()) else "off"),
-            tooltip="Toggle smooth mesh preview (key 3) on the selected meshes."), self._button(
-            "Apply", lambda: f"Smoothed {geometry.smooth(self._paths(), smooth_level.value())} meshes. Undo to revert.",
-            tooltip="Subdivide with OpenSubdiv, keeping creases.")))
-        form.addRow("Fill", self._row(self._button(
-            "Quad Fill", lambda: f"Filled {geometry.quad_fill(self._paths())} n-gons with quads. Undo to revert.",
-            tooltip="Split every n-gon into parallel quad strips (one triangle on odd sides)."), self._button(
+
+        def fix():
+            paths = self._paths()
+            fixed = geometry.fix_issues(paths, geometry.FIXABLE)
+            self._show_issues(geometry.diagnose(paths))
+            done = [f"{count} {issue.lower()}" for issue, count in fixed.items() if count]
+            return ("Fixed " + ", ".join(done) + ". Undo to revert.") if done else "Nothing to fix: no n-gons or zero-length edges."
+
+        self._section(form, "Topology")
+        form.addRow("Find", self._button("Check", lambda: self._check_topology(),
+                                         tooltip="Find non-manifold, zero-size, n-gon and open-border components."))
+        form.addRow(self.issues)
+        form.addRow("Repair", self._row(self._button(
+            "Fix", fix, tooltip="Split n-gons into quad strips and collapse zero-length edges on the selected meshes."), self._button(
             "Fill Holes", lambda: f"Capped {geometry.fill_holes(self._paths())} holes with quads. Undo to revert.",
             tooltip="Cap selected border edges, or every open border of the selected meshes, with quad strips.")))
-        form.addRow("Topology", self._button("Check", lambda: self._check_topology(),
-                                             tooltip="Find non-manifold, zero-size, n-gon and open-border components."))
-        form.addRow(self.issues)
-        self._section(form, "Placement")
-        form.addRow("Axis", axis)
+
+        self._section(form, "Normals")
+        form.addRow("Edges", self._row(*(self._button(label, lambda name=label: self._asset_action(name), tooltip=tip)
+                                         for label, tip in (("Harden", "Make every edge of the selected meshes hard."),
+                                                            ("Soften", "Make every edge of the selected meshes soft."),
+                                                            ("By Angle", "Harden edges sharper than an angle, soften the rest.")))))
+        form.addRow("Faces", self._row(self._button("Reverse", lambda: self._asset_action("Reverse Normals"),
+                                                    tooltip="Flip face direction on the selected meshes."),
+                                       self._button("Weighted", lambda: self._asset_action("Weighted Normals"),
+                                                    tooltip="Weight vertex normals by face angle and area.")))
+        return page
+
+    def _arrange(self):
+        """Everything that moves, copies or resizes whole objects."""
+        page, form = self._form()
+        align_axis = self._combo(AXES, "modelAxis")
+        mode = self._combo(("center", "min", "max"), "alignMode")
+        pivot = self._combo(("center", "min", "max", "origin"), "pivotMode")
+        self._section(form, "Align and pivot")
+        form.addRow("Axis", align_axis)
         form.addRow("Align to last", self._row(mode, self._button(
-            "Align", lambda: f"Aligned {geometry.align(self._paths(), axis.currentText(), mode.currentText())}",
-            tooltip="Align to the last selected mesh.")))
+            "Align", lambda: f"Aligned {geometry.align(self._paths(), align_axis.currentText(), mode.currentText())}",
+            tooltip="Align to the last selected mesh along the axis.")))
         form.addRow("Pivot", self._row(pivot, self._button(
-            "Set", lambda: f"Updated {geometry.set_pivot(self._paths(), pivot.currentText(), axis.currentText())}")))
+            "Set", lambda: f"Updated {geometry.set_pivot(self._paths(), pivot.currentText(), align_axis.currentText())}",
+            tooltip="Move pivots to the bounds center, min or max along the axis, or the origin.")))
+
+        mirror_axis = self._combo(AXES, "mirrorAxis")
         plane = self._combo(tuple(geometry.MIRROR_PLANES), "mirrorPlane")
         plane.setToolTip("World mirrors across the scene origin; Object across each mesh pivot.")
         side = self._combo(tuple(geometry.MIRROR_SIDES), "mirrorSide")
         side.setToolTip("Which half is kept and copied onto the other side along the axis.")
-        form.addRow("Mirror plane", self._row(plane, side))
-        form.addRow("Mirror", self._row(self._button(
-            "Mirror", lambda: f"Mirrored {geometry.mirror(self._paths(), axis.currentText(), plane.currentText(), side.currentText())} meshes. Undo to revert.",
-            tooltip="Cut the mesh at the plane, mirror the kept half and weld the seam."), self._button(
-            "Duplicate", lambda: f"Created {len(geometry.mirror_duplicate(self._paths(), axis.currentText()))} copies",
-            tooltip="Create a mirrored copy across the chosen world axis.")))
+        self._section(form, "Mirror")
+        form.addRow("Axis", mirror_axis)
+        form.addRow("Plane", self._row(plane, side))
+        form.addRow("", self._row(self._button(
+            "Mirror", lambda: f"Mirrored {geometry.mirror(self._paths(), mirror_axis.currentText(), plane.currentText(), side.currentText())} meshes. Undo to revert.",
+            primary=True, tooltip="Cut the mesh at the plane, mirror the kept half and weld the seam."), self._button(
+            "Duplicate", lambda: f"Created {len(geometry.mirror_duplicate(self._paths(), mirror_axis.currentText()))} copies",
+            tooltip="Create a mirrored copy across the world axis without welding.")))
+
         self._copy_section(form)
-        self._section(form, "Objects")
-        form.addRow("Rename", self._row(name, self._button(
-            "Rename", lambda: f"Renamed {len(geometry.rename(self._paths(), name.text()))} assets")))
+
+        fit_axis = self._combo(AXES, "fitAxis")
+        target = W.QLineEdit()
+        target.setMinimumWidth(0)
+        target.setAccessibleName("Target length")
+        target.setToolTip("Length with an optional unit: 10, 25 mm, 2 1/2 in. Without a unit the scene unit is used.")
+
+        def scene_unit():
+            unit = cmds.currentUnit(query=True, linear=True)
+            return unit if unit in UNITS else "cm"
+
+        def fit():
+            unit = scene_unit()
+            value = units.from_centimeters(units.parse_length(target.text(), unit), unit)
+            factor = geometry.fit_size(self._paths(), fit_axis.currentText(), value, unit)
+            return f"Scaled by {self._format(factor)}. Undo to revert."
+
+        self.fit_target = target
+        name = W.QLineEdit(placeholderText="Base name")
 
         def reset():
             paths = self._paths()
@@ -594,19 +626,28 @@ class Toolkit(W.QWidget):
                 return "Canceled"
             return f"Reset {geometry.reset_transforms(paths)} transforms"
 
+        self._section(form, "Objects")
+        form.addRow("Fit size", self._row(fit_axis, target, self._button(
+            "Fit", fit, tooltip="Scale uniformly so the size along the axis matches the target.")))
         form.addRow("Transforms", self._row(
             self._button("Freeze", lambda: self._asset_action("Freeze Transforms")),
             self._button("Reset", reset)))
-        form.addRow("Normals", self._button("Reverse", lambda: self._asset_action("Reverse Normals"),
-                                            tooltip="Flip face direction on the selected meshes."))
+        form.addRow("Rename", self._row(name, self._button(
+            "Rename", lambda: f"Renamed {len(geometry.rename(self._paths(), name.text()))} assets")))
+        self._sync_fit_unit()
         return page
+
+    def _sync_fit_unit(self):
+        target = getattr(self, "fit_target", None)
+        if target is not None:
+            target.setPlaceholderText("Length, " + cmds.currentUnit(query=True, linear=True))
 
     def _copy_section(self, form):
         """Houdini-style Copy and Transform; edits rebuild the last copies while their sources stay selected."""
         count = W.QSpinBox(minimum=geometry.COPY_COUNT_RANGE[0], maximum=geometry.COPY_COUNT_RANGE[1])
         count.setValue(self.settings.value("copyCount", 4, type=int))
         count.valueChanged.connect(lambda value: self.settings.setValue("copyCount", value))
-        move = [self._number(f"copyMove{a}", 0.0, -1e6, 1e6, 3) for a in AXES]
+        move = [self._number(f"copyMove{a}", 0.0, -1e6, 1e6, 2) for a in AXES]
         turn = [self._number(f"copyRotate{a}", 0.0, -360.0, 360.0, 1) for a in AXES]
         for box in turn:
             box.setSuffix("°")
@@ -619,6 +660,8 @@ class Toolkit(W.QWidget):
         instance.toggled.connect(lambda value: self.settings.setValue("copyInstance", value))
         for box in (*move, *turn):
             box.setMinimumWidth(VECTOR_FIELD)  # range-based size hints would widen the row past a compact dock
+            box.setButtonSymbols(W.QAbstractSpinBox.ButtonSymbols.NoButtons)  # wheel, arrow keys and typing still work
+            box.setObjectName("hstVector")
         for axis, box in zip(AXES, move):
             box.setToolTip(f"Offset per copy along world {axis.upper()} in scene units.")
         for axis, box in zip(AXES, turn):
@@ -692,22 +735,21 @@ class Toolkit(W.QWidget):
         cmds.select(self.issue_components[row], replace=True)
         return f"Selected {self.issues.item(row, 2).text()} {self.issues.item(row, 0).text().lower()}."
 
-    def _review(self, paths, sending):
+    def _review(self, paths):
         """Topology check before a send: (go on, status). Chosen fixes run on the source mesh first."""
         found = geometry.diagnose(paths)
         self._show_issues(found)
         if not found:
             return True, "Checked: no issues."
-        self._show_issues(found)
         lines = [f"{severity}: {issue}: {geometry.component_count(items):,}" for issue, severity, items in found]
         fixable = [issue for issue, _, _ in found if issue in geometry.FIXABLE]
         box = W.QMessageBox(self)
-        box.setWindowTitle("Check before send" if sending else "Check")
+        box.setWindowTitle("Check before send")
         box.setText("\n".join(lines))
         box.setInformativeText((f"Fix will repair {', '.join(fixable).lower()} on the scene mesh (one Undo). " if fixable else "")
                                + "Other issues need manual edits; Select shows them.")
-        fix = box.addButton("Fix and Send" if sending else "Fix", W.QMessageBox.ButtonRole.AcceptRole) if fixable else None
-        send = box.addButton("Send as is", W.QMessageBox.ButtonRole.DestructiveRole) if sending else None
+        fix = box.addButton("Fix and Send", W.QMessageBox.ButtonRole.AcceptRole) if fixable else None
+        send = box.addButton("Send as is", W.QMessageBox.ButtonRole.DestructiveRole)
         select = box.addButton("Select", W.QMessageBox.ButtonRole.ActionRole)
         box.addButton(W.QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(fix or select)
@@ -720,16 +762,13 @@ class Toolkit(W.QWidget):
         if clicked is fix:
             fixed = geometry.fix_issues(paths, fixable)
             self._show_issues(geometry.diagnose(paths))
-            return sending, "Fixed " + ", ".join(f"{count} {issue.lower()}" for issue, count in fixed.items()) + ". Undo to revert."
+            return True, "Fixed " + ", ".join(f"{count} {issue.lower()}" for issue, count in fixed.items()) + ". Undo to revert."
         return clicked is send, "Sent with known issues." if clicked is send else "Canceled."
-
-    def _check_send(self):
-        return self._review(self._paths(), sending=False)[1]
 
     def _goz_send(self):
         picked = cmds.ls(selection=True, objectsOnly=True, long=True) or []
         skipped = [n.rsplit("|", 1)[-1] for n in picked if not assets.shape_paths([n])]
-        go, checked = self._review(self._paths(), sending=True)
+        go, checked = self._review(self._paths())
         if not go:
             return checked
         message = bridge.goz_send(self._paths(), **self._goz_options())
@@ -748,9 +787,7 @@ class Toolkit(W.QWidget):
             self._button("Mesh", self._goz_send, primary=True,
                          tooltip="Send selected meshes. GoZ in ZBrush updates the same objects."),
             self._button("Faces", lambda: bridge.goz_send_piece(**self._goz_options()),
-                         tooltip="Send selected faces as a piece. It returns as a new object."),
-            self._button("Check", self._check_send,
-                         tooltip="Find topology issues on the selected meshes and offer to fix them. Send runs it too.")))
+                         tooltip="Send selected faces as a piece. It returns as a new object.")))
         self.goz_checks = {}
         for key, label, tip in (
                 ("merge", "Merge vertices", "Weld coincident vertices on the sent copy. Open seams split when ZBrush subdivides."),
@@ -832,7 +869,7 @@ class Toolkit(W.QWidget):
         form.addRow("Bake", self._button("Export Bake Set", bake,
             tooltip="Preflight, then export HP and LP with a shared asset ID, plus CAGE when it is selected."))
         form.addRow("High Poly", self._button("Toggle HP Visibility", lambda: bridge.toggle_hp(self._paths())))
-        self._section(form, "History")
+        self._section(form, "History", collapsed=True)
         self.history = W.QListWidget()
         self.history.setAccessibleName("Bridge history")
         self.history.setToolTip("Double-click to open the folder of an operation.")
