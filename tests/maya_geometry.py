@@ -206,6 +206,48 @@ class GeometryTests(unittest.TestCase):
         assets.batch(assets.selection(), "Unlock Normals")  # used to unlock the whole mesh
         self.assertEqual(assets.locked_vertices(shape), set(range(cmds.polyEvaluate(shape, vertex=True))) - {0})
 
+    def test_fill_and_fix_scope(self):
+        """Fill Holes and Fix act on what the selected components touch; a whole selected mesh is done whole."""
+        def hollow():
+            node = cmds.polyCylinder(subdivisionsAxis=12, subdivisionsHeight=2)[0]
+            cmds.delete(f"{node}.f[24:25]")  # both caps: two 12-edge holes; side rows touch one rim each
+            return node
+
+        def fill(*selection):
+            cmds.select(*selection, replace=True)
+            return geometry.fill_holes(assets.selection())
+
+        for picked, holes in ((lambda n: [n], 2), (lambda n: [n + ".e[0]"], 1), (lambda n: [n + ".vtx[0]"], 1),
+                              (lambda n: [n + ".f[0]"], 1), (lambda n: [n + ".e[12]"], 0)):  # e[12]: middle ring
+            cmds.file(new=True, force=True)
+            node = hollow()
+            self.assertEqual(fill(*picked(node)), holes, picked(node))
+        cmds.file(new=True, force=True)
+        whole, edge = hollow(), hollow()
+        self.assertEqual(fill(whole, edge + ".e[0]"), 3, "a whole object next to components on another mesh")
+
+        def fix(*selection):
+            cmds.select(*selection, replace=True)
+            return geometry.fix_issues(assets.selection(), geometry.FIXABLE)
+
+        cmds.file(new=True, force=True)
+        cylinder = cmds.polyCylinder(subdivisionsAxis=12)[0]  # f[12], f[13]: 12-gon caps
+        for picked, ngons in (([cylinder + ".f[0]"], 0), ([cylinder + ".f[12]"], 1), ([cylinder + ".e[0]"], 1),
+                              ([cylinder], 2)):
+            self.assertEqual(fix(*picked)["N-gons"], ngons, picked)
+            cmds.undo()
+        cube = cmds.polyCube()[0]
+        cmds.move(*cmds.pointPosition(f"{cube}.vtx[0]"), f"{cube}.vtx[1]", absolute=True)  # zero edge e[0]
+        cmds.move(*cmds.pointPosition(f"{cube}.vtx[6]"), f"{cube}.vtx[7]", absolute=True)  # zero edge on the far side
+        self.assertEqual(fix(cube + ".e[0]")["Zero-length edges"], 1)
+        self.assertEqual(len(geometry._short_edges(self.mesh(cube))), 1, "the unselected zero edge must stay")
+        cmds.undo()
+        self.assertEqual(fix(cube + ".f[1]")["Zero-length edges"], 0, "face away from both zero edges")
+        self.assertEqual(fix(cube)["Zero-length edges"], 2)
+        cmds.undo()
+        cmds.select(cylinder + ".f[12]", cube + ".e[0]", replace=True)  # n-gon cap and a zero edge in one Fix
+        self.assertEqual(geometry.fix_issues(assets.selection(), geometry.FIXABLE), {"N-gons": 1, "Zero-length edges": 1})
+
     def test_fix_crease_smooth(self):
         cylinder = self.mesh(cmds.polyCylinder(subdivisionsAxis=12)[0])
         triangle = cmds.polyCube()[0]

@@ -14,7 +14,7 @@ ROLE_ATTR = "hstRole"
 ANGLE_AREA_WEIGHTED = 3
 ANGLE_RANGE = (0.0, 180.0)  # degrees: edge smoothing angle and normal tolerance
 EDGE_ANGLE_DEFAULT = 60.0
-EDGE_MASK, FACE_MASK = 32, 34  # cmds.filterExpand selectionMask
+FACE_MASK = 34  # cmds.filterExpand selectionMask
 
 
 def dag(path):

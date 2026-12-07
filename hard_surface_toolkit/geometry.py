@@ -6,7 +6,7 @@ import re
 import maya.api.OpenMaya as om
 from maya import cmds
 
-from .assets import EDGE_MASK, components as _components, dag as _dag, ensure_local, kept_selection, scoped as _scoped, shape_paths as _shape_paths, undo
+from .assets import components as _components, dag as _dag, ensure_local, kept_selection, scoped as _scoped, shape_paths as _shape_paths, undo
 from .units import from_centimeters, parse_length
 
 
@@ -369,19 +369,19 @@ def quad_fill(paths):
 
 
 def fill_holes(paths):
-    """Cap open borders with quad strips: selected border edges, or every border of the selected meshes.
-    Returns the hole count."""
-    edges = cmds.filterExpand(cmds.ls(selection=True, long=True) or [], selectionMask=EDGE_MASK, fullPath=True) or []
-    meshes = _mesh_paths(sorted({edge.split(".", 1)[0] for edge in edges}) if edges else paths)
+    """Cap open borders with quad strips: holes touching the selected components (edges, vertices or faces,
+    converted to edges like Maya's tools), or every hole of a whole selected mesh. Returns the hole count."""
+    meshes = _mesh_paths(paths)
     ensure_local(meshes, "Fill holes")
     created = {}
     with undo("Fill holes"):
-        for path in meshes:
+        for path, scope in _scoped(meshes, "e").items():
+            border = _border_edges(path)
+            if scope is not None:
+                border = sorted(set(border).intersection(scope))
             before = cmds.polyEvaluate(path, face=True)
-            mine = [edge for edge in edges if edge.split(".", 1)[0] in (path, cmds.listRelatives(path, parent=True, fullPath=True)[0])]
-            border = mine or [f"{path}.e[{i}]" for i in _border_edges(path)]
             if border:
-                cmds.polyCloseBorder(border)
+                cmds.polyCloseBorder(_components(path, "e", border))  # one edge of a hole caps the whole loop
             created[path] = set(range(before, cmds.polyEvaluate(path, face=True)))
         _quad_fill(meshes, created)
     return sum(len(faces) for faces in created.values())
@@ -392,6 +392,18 @@ def _border_edges(path):
     found = []
     while not edges.isDone():
         if edges.onBoundary():
+            found.append(edges.index())
+        edges.next()
+    return found
+
+
+def _short_edges(path, points=None):
+    """Zero-length edges (shorter than SHORT_EDGE_CM); with points, only edges whose both vertices are in it."""
+    edges = om.MItMeshEdge(_dag(path))
+    found = []
+    while not edges.isDone():
+        if edges.length(om.MSpace.kWorld) < SHORT_EDGE_CM and (
+                points is None or (edges.vertexId(0) in points and edges.vertexId(1) in points)):
             found.append(edges.index())
         edges.next()
     return found
@@ -437,18 +449,10 @@ def diagnose(paths):
             if faces.polygonVertexCount() > 4:
                 ngons.append(faces.index())
             faces.next()
-        short, border = [], []
-        edges = om.MItMeshEdge(dag)
-        while not edges.isDone():
-            if edges.length(om.MSpace.kWorld) < SHORT_EDGE_CM:
-                short.append(edges.index())
-            if edges.onBoundary():
-                border.append(edges.index())
-            edges.next()
         add("Zero-area faces", _components(path, "f", zero))
-        add("Zero-length edges", _components(path, "e", short))
+        add("Zero-length edges", _components(path, "e", _short_edges(path)))
         add("N-gons", _components(path, "f", ngons))
-        add("Open borders", _components(path, "e", border))
+        add("Open borders", _components(path, "e", _border_edges(path)))
     return [(issue, ISSUES[issue], components) for issue, components in
             sorted(found.items(), key=lambda item: SEVERITY.index(ISSUES[item[0]])) if components]
 
@@ -524,31 +528,27 @@ def reset_transforms(paths):
     return len(transforms)
 
 
-def _issue(paths, issue):
-    return next((components for kind, _, components in diagnose(paths) if kind == issue), [])
-
-
 def fix_issues(paths, issues):
-    """Repair the chosen FIXABLE issues on the source meshes in one Undo step; returns {issue: count}.
-    N-gons become parallel quad strips (one triangle on odd sides); zero-length edges collapse."""
+    """Repair the chosen FIXABLE issues in one Undo step; returns {issue: count}. N-gons become parallel quad
+    strips (one triangle on odd sides); zero-length edges collapse. Selected components limit the repair like
+    Maya's tools: n-gons among the faces they convert to, zero-length edges between their vertices; a whole
+    selected mesh is repaired whole."""
     meshes = _mesh_paths(paths)
     ensure_local(meshes, "Fix")
+    as_sets = lambda scopes: {path: None if indices is None else set(indices) for path, indices in scopes.items()}
+    faces, points = as_sets(_scoped(meshes, "f")), as_sets(_scoped(meshes, "vtx"))  # read before any edit
     fixed = {}
     with undo("Fix topology"):
-        for issue in (i for i in FIXABLE if i in issues):
-            # Re-diagnose per kind: every repair renumbers components.
-            components = _issue(meshes, issue)
-            fixed[issue] = component_count(components)
-            if not components:
-                continue
-            if issue == "N-gons":
-                _quad_fill(meshes)
-            else:  # one merge per mesh: polyMergeVertex refuses several objects
-                for path in meshes:
-                    mine = [item for item in components if item.split(".", 1)[0] == path]
-                    if mine:
-                        cmds.polyMergeVertex(cmds.polyListComponentConversion(mine, toVertex=True),
-                                             distance=scene_units(SHORT_EDGE_CM))
+        if "N-gons" in issues:
+            fixed["N-gons"] = _quad_fill(meshes, faces)  # keeps vertex IDs, so points stay valid below
+        if "Zero-length edges" in issues:
+            fixed["Zero-length edges"] = 0
+            for path in meshes:  # one merge per mesh: polyMergeVertex refuses several objects
+                short = _short_edges(path, points[path])
+                if short:
+                    fixed["Zero-length edges"] += len(short)
+                    cmds.polyMergeVertex(cmds.polyListComponentConversion(_components(path, "e", short), toVertex=True),
+                                         distance=scene_units(SHORT_EDGE_CM))
     return fixed
 
 

@@ -621,9 +621,9 @@ class Toolkit(W.QWidget):
                                          tooltip="Find non-manifold, zero-size, n-gon and open-border components."))
         form.addRow(self.issues)
         form.addRow("Repair", self._row(self._button(
-            "Fix", fix, tooltip="Split n-gons into quad strips and collapse zero-length edges on the selected meshes."), self._button(
+            "Fix", fix, tooltip="Split n-gons into quad strips and collapse zero-length edges: within the selected components, or on whole selected meshes."), self._button(
             "Fill Holes", lambda: f"Capped {geometry.fill_holes(self._paths())} holes with quads. Undo to revert.",
-            tooltip="Cap selected border edges, or every open border of the selected meshes, with quad strips.")))
+            tooltip="Cap holes touching the selected edges, vertices or faces, or every hole of whole selected meshes, with quad strips.")))
 
         self._section(form, "Normals")
         form.addRow("Edges", self._row(*(self._button(label, lambda name=label: self._asset_action(name), tooltip=tip)
