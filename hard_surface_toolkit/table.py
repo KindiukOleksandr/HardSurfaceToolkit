@@ -98,6 +98,7 @@ class AssetsPage(W.QWidget):
     def __init__(self, settings, menu_factory, action_factory, parent=None):
         super().__init__(parent)
         self.setObjectName("hstAssets")
+        self.setAttribute(Q.Qt.WidgetAttribute.WA_StyledBackground)  # paint the QSS canvas, not Maya's grey
         self.settings = settings
         self.menu_factory = menu_factory
         self.model = AssetModel(self)

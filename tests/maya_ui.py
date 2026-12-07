@@ -217,6 +217,19 @@ def run():
             for vector in model_page.findChildren(QtWidgets.QDoubleSpinBox, "hstVector"):
                 text = vector.textFromValue(-360.0 if vector.suffix() else -99.99)  # typical step, full rotation
                 assert vector.lineEdit().width() >= vector.fontMetrics().horizontalAdvance(text), (text, vector.lineEdit().width())
+            # Wide docks flow cards into columns that hug their content; narrow docks keep one column.
+            assert widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
+            for size, columns in ((360, 1), (1000, 2), (1920, 4)):
+                widget.resize(size, 900)
+                widget.tabs.setCurrentIndex(1)
+                app.processEvents()
+                grid = widget.card_stacks[0]
+                assert len(grid.columns) == columns, (size, len(grid.columns))
+                assert sum(c.width() for c in grid.columns) <= 1600, size
+                assert all(frame.height() <= frame.sizeHint().height() + 1 for frame in grid.frames), size
+            widget.tabs.setCurrentIndex(2)
+            widget.resize(360, 480)
+            app.processEvents()
             # Fit size lives in Arrange and accepts a unit suffix.
             fitted = cmds.polyCube(name="fitted")[0]
             cmds.select(fitted)

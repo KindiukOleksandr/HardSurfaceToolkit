@@ -13,7 +13,7 @@ from . import assets, bridge, geometry, normals, units
 from maya.api import OpenMaya as om
 
 from .table import AssetsPage, release_callbacks
-from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_PAD, FORM_MAX_WIDTH, GAP, MIN_WIDTH, VECTOR_FIELD, stylesheet
+from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, GAP, PAGE_MAX_WIDTH, MIN_WIDTH, VECTOR_FIELD, stylesheet
 
 
 UNITS = ("in", "cm", "mm")
@@ -32,6 +32,7 @@ class Toolkit(W.QWidget):
     def __init__(self, parent=None, *, watch=True, settings=None):
         super().__init__(parent)
         self.setObjectName("hardSurfaceToolkitContent")
+        self.setAttribute(Q.Qt.WidgetAttribute.WA_StyledBackground)  # QWidget subclasses skip QSS backgrounds otherwise
         self.setMinimumWidth(MIN_WIDTH)
         preferences = Path(cmds.internalVar(userPrefDir=True)) / "hardSurfaceToolkit.ini"
         self.settings = settings or Q.QSettings(str(preferences), Q.QSettings.Format.IniFormat)
@@ -109,22 +110,15 @@ class Toolkit(W.QWidget):
             self._say(f"Action failed: {error}", failed=True)
 
     def _form(self):
-        """Scrollable page of section cards; returns (page widget, card stack). Rows go to the latest card."""
-        shell = W.QWidget()
-        shell.setObjectName("hstForm")
-        body = W.QWidget()
-        body.setMaximumWidth(FORM_MAX_WIDTH)
-        form = _Cards(body)
+        """Scrollable page of section cards; returns (page widget, card grid). Rows go to the latest card."""
+        form = _Cards()
+        form.setObjectName("hstForm")
         self.card_stacks.append(form)
         scroll = W.QScrollArea()
         scroll.setObjectName("hstFormPage")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(W.QFrame.Shape.NoFrame)
-        layout = W.QVBoxLayout(shell)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(body, 0, Q.Qt.AlignmentFlag.AlignTop)
-        layout.addStretch()
-        scroll.setWidget(shell)
+        scroll.setWidget(form)
         return scroll, form
 
     def _section(self, form, title, collapsed=False):
@@ -924,13 +918,19 @@ class Toolkit(W.QWidget):
         return self._confirm("Preflight", "\n".join(lines) + "\n\nExport anyway?")
 
 
-class _Cards:
-    """Vertical stack of section cards. addRow() fills the latest card's two-column form."""
+class _Cards(W.QWidget):
+    """Section cards in responsive columns: one per CARD_COLUMN_MIN of width, up to CARD_COLUMNS_MAX,
+    each at most CARD_MAX_WIDTH, the grid at most PAGE_MAX_WIDTH and centered. Cards keep reading order top to bottom, left to right.
+    addRow() fills the latest card's two-column form."""
 
-    def __init__(self, parent):
-        self.stack = W.QVBoxLayout(parent)
-        self.stack.setContentsMargins(GAP, GAP, GAP, GAP)
-        self.stack.setSpacing(GAP)
+    def __init__(self):
+        super().__init__()
+        self.setAttribute(Q.Qt.WidgetAttribute.WA_StyledBackground)
+        self.row = W.QHBoxLayout(self)
+        self.row.setContentsMargins(GAP, GAP, GAP, GAP)
+        self.row.setSpacing(GAP)
+        self.frames = []
+        self.columns = []
         self.form = None
         self.forms = []
 
@@ -945,6 +945,7 @@ class _Cards:
     def card(self, header):
         frame = W.QFrame()
         frame.setObjectName("hstCard")
+        frame.setSizePolicy(W.QSizePolicy.Policy.Preferred, W.QSizePolicy.Policy.Maximum)  # cards hug content; columns end in a stretch
         outer = W.QVBoxLayout(frame)
         outer.setContentsMargins(GAP, CARD_PAD // 2, GAP, CARD_PAD)
         outer.setSpacing(GAP // 2)
@@ -957,8 +958,43 @@ class _Cards:
         self.form.setRowWrapPolicy(W.QFormLayout.RowWrapPolicy.WrapLongRows)
         self.forms.append(self.form)
         outer.addWidget(body)
-        self.stack.addWidget(frame)
+        self.frames.append(frame)
+        self._flow(1 if not self.columns else len(self.columns), force=True)
         return body
 
     def addRow(self, *args):
         self.form.addRow(*args)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._flow(max(1, min(CARD_COLUMNS_MAX, len(self.frames), min(event.size().width(), PAGE_MAX_WIDTH) // CARD_COLUMN_MIN)))
+
+    def _flow(self, count, force=False):
+        """Split cards into count contiguous columns of similar height."""
+        if count == len(self.columns) and not force:
+            return
+        heights = [frame.sizeHint().height() for frame in self.frames]
+        target, groups, total = sum(heights) / count, [[]], 0
+        for frame, height in zip(self.frames, heights):
+            if groups[-1] and total + height / 2 > target * len(groups) and len(groups) < count:
+                groups.append([])
+            groups[-1].append(frame)
+            total += height
+        while self.row.count():
+            self.row.takeAt(0)  # stretches and old columns; frames move to the new columns below
+        for column in self.columns:
+            column.deleteLater()
+        self.columns = []
+        self.row.addStretch()
+        for group in groups:
+            column = W.QWidget()
+            column.setMaximumWidth(min(CARD_MAX_WIDTH, (PAGE_MAX_WIDTH - GAP * (count + 1)) // count))
+            stack = W.QVBoxLayout(column)
+            stack.setContentsMargins(0, 0, 0, 0)
+            stack.setSpacing(GAP)
+            for frame in group:
+                stack.addWidget(frame)
+            stack.addStretch()
+            self.row.addWidget(column, 1)
+            self.columns.append(column)
+        self.row.addStretch()
