@@ -140,6 +140,7 @@ class AssetsPage(W.QWidget):
         columns = W.QMenu("Columns", self.view_menu)
         self.view_menu.addMenu(columns)
         self.view_button.setMenu(self.view_menu)
+        self.view_button.setProperty("menuButton", True)
         for column, label in enumerate(COLUMNS[1:], 1):
             entry = columns.addAction(label)
             entry.setCheckable(True)
@@ -177,6 +178,7 @@ class AssetsPage(W.QWidget):
         self.actions_button.setAccessibleName("More mesh actions")
         self.action_menu = menu_factory(self.actions_button, False)
         self.actions_button.setMenu(self.action_menu)
+        self.actions_button.setProperty("menuButton", True)
         actions.addWidget(self.actions_button)
         self.quick_actions.append(self.actions_button)
         for button in self.quick_actions:

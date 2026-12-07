@@ -13,7 +13,7 @@ from . import assets, bridge, geometry, normals, units
 from maya.api import OpenMaya as om
 
 from .table import AssetsPage, release_callbacks
-from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, FORM_MAX_WIDTH, GAP, MIN_WIDTH, stylesheet
+from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_PAD, FORM_MAX_WIDTH, GAP, MIN_WIDTH, VECTOR_FIELD, stylesheet
 
 
 UNITS = ("in", "cm", "mm")
@@ -37,6 +37,7 @@ class Toolkit(W.QWidget):
         self.settings = settings or Q.QSettings(str(preferences), Q.QSettings.Format.IniFormat)
         self.setStyleSheet(stylesheet())
         self.sections = []
+        self.card_stacks = []
         self.matrix_callbacks = []
         self.bevel_node = None
         self.live_timer = Q.QTimer(self, singleShot=True, interval=LIVE_DELAY_MS)
@@ -75,6 +76,12 @@ class Toolkit(W.QWidget):
         status.addWidget(self.context, CONTEXT_STRETCH)
         layout.addLayout(status)
         self._apply_sections()
+        for stack in self.card_stacks:
+            stack.align_labels()
+        # Hand cursor on everything clickable; text fields keep the I-beam, spin boxes the arrow.
+        for kind in (W.QAbstractButton, W.QComboBox, W.QTabBar):
+            for clickable in self.findChildren(kind):
+                clickable.setCursor(Q.Qt.CursorShape.PointingHandCursor)
         if watch:
             self.assets.start()
 
@@ -99,15 +106,13 @@ class Toolkit(W.QWidget):
             self._say(f"Action failed: {error}", failed=True)
 
     def _form(self):
+        """Scrollable page of section cards; returns (page widget, card stack). Rows go to the latest card."""
         shell = W.QWidget()
         shell.setObjectName("hstForm")
         body = W.QWidget()
         body.setMaximumWidth(FORM_MAX_WIDTH)
-        form = W.QFormLayout(body)
-        form.setContentsMargins(GAP, GAP, GAP, GAP)
-        form.setSpacing(GAP)
-        form.setFieldGrowthPolicy(W.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        form.setRowWrapPolicy(W.QFormLayout.RowWrapPolicy.WrapLongRows)
+        form = _Cards(body)
+        self.card_stacks.append(form)
         scroll = W.QScrollArea()
         scroll.setObjectName("hstFormPage")
         scroll.setWidgetResizable(True)
@@ -120,23 +125,18 @@ class Toolkit(W.QWidget):
         return scroll, form
 
     def _section(self, form, title):
-        """Collapsible heading; it owns the form rows up to the next heading."""
+        """Collapsible card; it owns the rows added until the next section."""
         button = W.QToolButton(text=title, checkable=True, checked=True)
         button.setObjectName("hstSection")
         button.setToolButtonStyle(Q.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         button.setAccessibleName(f"{title} section")
-        self.sections.append((form, form.rowCount(), button))
-        form.addRow(button)
+        self.sections.append((form.card(button), button))
 
     def _apply_sections(self):
-        for form, row, button in self.sections:
-            rows = [other for owner, other, _ in self.sections if owner is form and other > row]
-            last = min(rows, default=form.rowCount())
-
-            def show(expanded, form=form, first=row + 1, last=last, button=button):
+        for body, button in self.sections:
+            def show(expanded, body=body, button=button):
                 button.setArrowType(Q.Qt.ArrowType.DownArrow if expanded else Q.Qt.ArrowType.RightArrow)
-                for index in range(first, last):
-                    form.setRowVisible(index, expanded)
+                body.setVisible(expanded)
                 self.settings.setValue(f"collapsed/{button.text()}", not expanded)
 
             button.toggled.connect(show)
@@ -383,7 +383,6 @@ class Toolkit(W.QWidget):
         self._section(form, "Convert units")
         form.addRow("From", self._row(self.measure_input, self.measure_from))
         form.addRow("To", self._row(self.measure_to, self._button("Swap", swap)))
-        self.precision.setMaximumWidth(self.precision.sizeHint().width() + GAP * 2)
         form.addRow("Digits after decimal", self.precision)
         form.addRow("Result", self.measure_result)
 
@@ -553,11 +552,17 @@ class Toolkit(W.QWidget):
             "Crease", lambda: f"Creased {geometry.crease_by_angle(self._paths(), crease_angle.value(), crease_level.value())} edges",
             tooltip="Crease sharp edges by angle and clear the rest, so Smooth keeps hard-surface shapes.")))
         form.addRow("Sharpness", crease_level)
-        form.addRow("Smooth", self._row(smooth_level, self._button(
+        form.addRow("Smooth level", smooth_level)
+        form.addRow("Smooth", self._row(self._button(
             "Preview", lambda: "Smooth preview " + ("on" if geometry.smooth_preview(self._paths(), smooth_level.value()) else "off"),
             tooltip="Toggle smooth mesh preview (key 3) on the selected meshes."), self._button(
             "Apply", lambda: f"Smoothed {geometry.smooth(self._paths(), smooth_level.value())} meshes. Undo to revert.",
             tooltip="Subdivide with OpenSubdiv, keeping creases.")))
+        form.addRow("Fill", self._row(self._button(
+            "Quad Fill", lambda: f"Filled {geometry.quad_fill(self._paths())} n-gons with quads. Undo to revert.",
+            tooltip="Split every n-gon into parallel quad strips (one triangle on odd sides)."), self._button(
+            "Fill Holes", lambda: f"Capped {geometry.fill_holes(self._paths())} holes with quads. Undo to revert.",
+            tooltip="Cap selected border edges, or every open border of the selected meshes, with quad strips.")))
         form.addRow("Topology", self._button("Check", lambda: self._check_topology(),
                                              tooltip="Find non-manifold, zero-size, n-gon and open-border components."))
         form.addRow(self.issues)
@@ -568,9 +573,17 @@ class Toolkit(W.QWidget):
             tooltip="Align to the last selected mesh.")))
         form.addRow("Pivot", self._row(pivot, self._button(
             "Set", lambda: f"Updated {geometry.set_pivot(self._paths(), pivot.currentText(), axis.currentText())}")))
-        form.addRow("Mirror", self._button(
+        plane = self._combo(tuple(geometry.MIRROR_PLANES), "mirrorPlane")
+        plane.setToolTip("World mirrors across the scene origin; Object across each mesh pivot.")
+        side = self._combo(tuple(geometry.MIRROR_SIDES), "mirrorSide")
+        side.setToolTip("Which half is kept and copied onto the other side along the axis.")
+        form.addRow("Mirror plane", self._row(plane, side))
+        form.addRow("Mirror", self._row(self._button(
+            "Mirror", lambda: f"Mirrored {geometry.mirror(self._paths(), axis.currentText(), plane.currentText(), side.currentText())} meshes. Undo to revert.",
+            tooltip="Cut the mesh at the plane, mirror the kept half and weld the seam."), self._button(
             "Duplicate", lambda: f"Created {len(geometry.mirror_duplicate(self._paths(), axis.currentText()))} copies",
-            tooltip="Create a mirrored copy across the chosen world axis."))
+            tooltip="Create a mirrored copy across the chosen world axis.")))
+        self._copy_section(form)
         self._section(form, "Objects")
         form.addRow("Rename", self._row(name, self._button(
             "Rename", lambda: f"Renamed {len(geometry.rename(self._paths(), name.text()))} assets")))
@@ -587,6 +600,55 @@ class Toolkit(W.QWidget):
         form.addRow("Normals", self._button("Reverse", lambda: self._asset_action("Reverse Normals"),
                                             tooltip="Flip face direction on the selected meshes."))
         return page
+
+    def _copy_section(self, form):
+        """Houdini-style Copy and Transform; edits rebuild the last copies while their sources stay selected."""
+        count = W.QSpinBox(minimum=geometry.COPY_COUNT_RANGE[0], maximum=geometry.COPY_COUNT_RANGE[1])
+        count.setValue(self.settings.value("copyCount", 4, type=int))
+        count.valueChanged.connect(lambda value: self.settings.setValue("copyCount", value))
+        move = [self._number(f"copyMove{a}", 0.0, -1e6, 1e6, 3) for a in AXES]
+        turn = [self._number(f"copyRotate{a}", 0.0, -360.0, 360.0, 1) for a in AXES]
+        for box in turn:
+            box.setSuffix("°")
+        scale = self._number("copyScale", 1.0, 0.001, 1000.0, 3)
+        pivot = self._combo(geometry.COPY_PIVOTS, "copyPivot")
+        pivot.setToolTip("Point the copies scale and rotate around: selection bounds center or edge, world origin, or each object pivot.")
+        instance = W.QCheckBox("Instance")
+        instance.setToolTip("Copies share the source mesh: edits to the source show on every copy.")
+        instance.setChecked(self.settings.value("copyInstance", False, type=bool))
+        instance.toggled.connect(lambda value: self.settings.setValue("copyInstance", value))
+        for box in (*move, *turn):
+            box.setMinimumWidth(VECTOR_FIELD)  # range-based size hints would widen the row past a compact dock
+        for axis, box in zip(AXES, move):
+            box.setToolTip(f"Offset per copy along world {axis.upper()} in scene units.")
+        for axis, box in zip(AXES, turn):
+            box.setToolTip(f"Rotation per copy around {axis.upper()}; accumulates like Houdini.")
+        scale.setToolTip("Uniform scale per copy; accumulates, so 0.9 shrinks each copy further.")
+        self.copy_run = None
+
+        def run(replace=()):
+            sources = self._paths()
+            copies = geometry.copy_transform(sources, count.value(), [b.value() for b in move], [b.value() for b in turn],
+                                             scale.value(), pivot.currentText(), instance.isChecked(), replace)
+            self.copy_run = (sources, copies)
+            return f"Made {len(copies)} copies. Change the values to adjust them; Undo to revert."
+
+        def adjust(*_):
+            if self.copy_run and assets.selection() == self.copy_run[0]:
+                self._run(lambda: run(self.copy_run[1]))
+
+        for box in (count, scale, *move, *turn):
+            box.valueChanged.connect(adjust)
+        pivot.currentTextChanged.connect(adjust)
+        instance.toggled.connect(adjust)
+        self._section(form, "Copy and transform")
+        form.addRow("Copies", self._row(count, instance))
+        form.addRow("Move", self._row(*move))
+        form.addRow("Rotate", self._row(*turn))
+        form.addRow("Scale", scale)
+        form.addRow("Pivot", pivot)
+        form.addRow("", self._button("Copy", lambda: run(), primary=True,
+                                     tooltip="Copy the selected objects; each copy applies the step once more."))
 
     def _bevel_values(self):
         return self.bevel_width.value(), self.bevel_segments.value(), self.bevel_depth.value()
@@ -823,3 +885,43 @@ class Toolkit(W.QWidget):
             self._report("Preflight", "Export blocked. Fix these errors and export again.\n\n" + "\n".join(lines))
             return False
         return self._confirm("Preflight", "\n".join(lines) + "\n\nExport anyway?")
+
+
+class _Cards:
+    """Vertical stack of section cards. addRow() fills the latest card's two-column form."""
+
+    def __init__(self, parent):
+        self.stack = W.QVBoxLayout(parent)
+        self.stack.setContentsMargins(GAP, GAP, GAP, GAP)
+        self.stack.setSpacing(GAP)
+        self.form = None
+        self.forms = []
+
+    def align_labels(self):
+        """One label column per page: every card's controls start at the same x."""
+        labels = [form.itemAt(row, W.QFormLayout.ItemRole.LabelRole) for form in self.forms for row in range(form.rowCount())]
+        labels = [item.widget() for item in labels if item and item.widget()]
+        width = max((label.sizeHint().width() for label in labels), default=0)
+        for label in labels:
+            label.setMinimumWidth(width)
+
+    def card(self, header):
+        frame = W.QFrame()
+        frame.setObjectName("hstCard")
+        outer = W.QVBoxLayout(frame)
+        outer.setContentsMargins(GAP, CARD_PAD // 2, GAP, CARD_PAD)
+        outer.setSpacing(GAP // 2)
+        outer.addWidget(header)
+        body = W.QWidget()
+        self.form = W.QFormLayout(body)
+        self.form.setContentsMargins(0, 0, 0, 0)
+        self.form.setSpacing(GAP)
+        self.form.setFieldGrowthPolicy(W.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.form.setRowWrapPolicy(W.QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.forms.append(self.form)
+        outer.addWidget(body)
+        self.stack.addWidget(frame)
+        return body
+
+    def addRow(self, *args):
+        self.form.addRow(*args)

@@ -12,7 +12,7 @@ maya.standalone.initialize(name="python")
 from maya import cmds
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from hard_surface_toolkit import assets, bridge
+from hard_surface_toolkit import assets, bridge, geometry
 from hard_surface_toolkit.theme import BODY_PX, COLORS, SECONDARY_PX
 from hard_surface_toolkit.ui import Toolkit
 
@@ -193,17 +193,40 @@ def run():
             widget._run(widget._check_send)
             assert widget.status.text().startswith("Fixed 2 n-gons") and cmds.polyEvaluate(capped, face=True) == 22, widget.status.text()
             assert widget.issues.item(0, 0).text() == "No issues found"
-            form, row, section = widget.sections[0]
+            # Copy and Transform: a value change rebuilds the last copies while the source stays selected.
+            widget.tabs.setCurrentIndex(2)
+            model_page = widget.tabs.currentWidget()
+            meshes = lambda: len(cmds.ls(type="mesh", noIntermediate=True))
+            source = cmds.polyCube(name="bolt")[0]
+            cmds.select(source)
+            before = meshes()
+            copies_box = next(b for b in model_page.findChildren(QtWidgets.QSpinBox) if b.toolTip() == "" and b.maximum() == geometry.COPY_COUNT_RANGE[1])
+            copies_box.setValue(3)
+            next(b for b in model_page.findChildren(QtWidgets.QPushButton) if b.text() == "Copy").click()
+            assert meshes() == before + 3, widget.status.text()
+            copies_box.setValue(5)
+            assert meshes() == before + 5 and cmds.ls(selection=True) == ["bolt"], widget.status.text()
+            cmds.select(clear=True)
+            copies_box.setValue(2)
+            assert meshes() == before + 5, "copies rebuilt without their source selected"
+            hand = QtCore.Qt.CursorShape.PointingHandCursor
+            assert all(b.cursor().shape() == hand for b in widget.findChildren(QtWidgets.QAbstractButton) if b.window() is widget)
+            assert widget.tabs.tabBar().cursor().shape() == hand
+            sheet = widget.styleSheet()
+            for state in ("QPushButton:hover", "QPushButton:pressed", "QPushButton:focus", "QPushButton:disabled",
+                          "QLineEdit:disabled", "QComboBox:on", "QCheckBox:disabled", "QCheckBox::indicator:checked",
+                          "QTabBar::tab:selected", "QTabBar::tab:focus", "QTableView::item:hover", "QToolButton#hstSection:focus"):
+                assert state in sheet, state
+            body, section = widget.sections[0]
             section.click()
-            assert not section.isChecked() and not form.isRowVisible(row + 1)
-            assert form.isRowVisible(widget.sections[1][1])
+            assert not section.isChecked() and body.isHidden() and not widget.sections[1][0].isHidden()
             settings.sync()
             assert settings.value("collapsed/" + section.text(), type=bool)
             reopened = Toolkit(settings=settings, watch=False)
-            assert not reopened.sections[0][2].isChecked() and not reopened.sections[0][0].isRowVisible(row + 1)
+            assert not reopened.sections[0][1].isChecked() and reopened.sections[0][0].isHidden()
             reopened.deleteLater()
             section.click()
-            assert form.isRowVisible(row + 1)
+            assert not body.isHidden()
             widget.tabs.setCurrentIndex(3)
             bridge_page = widget.tabs.currentWidget()
             folder_field = next(f for f in bridge_page.findChildren(QtWidgets.QLineEdit)

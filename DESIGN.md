@@ -1,20 +1,24 @@
 # Hard Surface Toolkit UI
 
-Compact Maya utility with a dark palette, neutral surfaces and a muted blue accent for selection and the primary action. Qt retains its keyboard behavior, combo arrows and scrollbars. Keep Assets first and group related operations within each tab.
+Compact Maya utility in a calm dark product style (decided 2026-12-07 from the owner's reference): near-black canvas, rounded section cards, filled pill controls without outlines, a segmented pill tab bar whose selected tab is inverted (light fill, dark text), and a light primary pill. A periwinkle accent marks focus, checked boxes and table selection. No gradients, glow or glass: they cost legibility in a Maya dock. Combo, spin and menu arrows are single-color SVG chevrons in `hard_surface_toolkit/icons`. Keep Assets first and group related operations within each tab.
 
 | Token | Value |
 | --- | --- |
 | Gap | 8 px |
 | Body / secondary | 13 / 12 px |
-| Control / table row | 28 px |
+| Control (pill radius 16) / table row | 32 / 28 px |
+| Card radius / padding | 16 px / 8 px sides, 12 px bottom |
+| Table and list radius | 10 px |
 | Initial dock | 720 × 520 px |
 | Minimum content width | 360 px |
 | Status : context width | 3 : 2 |
 
 Assets keeps search and display options on the first row, with Smart Unlock, Frame, Isolate and More on the second. Name and count columns have individual default widths. Numeric cells align right. Selection, Details and Scene each have a labeled metric row with extended counts on hover. Details lists roles and export checks (referenced, instanced, with history, not frozen) with object names on hover. The status row splits 3:2 between the last action (error color on failure) and the live context: selected objects, component counts by kind and the scene unit, updated on every tab. Both parts truncate with the full text on hover.
 
-The remaining tabs use collapsible section headings (Qt arrow, click or Space) in a scrollable two-column form; the collapsed state persists per section. Fields grow at compact widths and cap on wide docks. The Measure result shows the rounded value directly on its copy button and confirms copying in the status row. All styling and sizing tokens live in `theme.py`. Use plain text actions, visible keyboard focus, and confirmations for destructive operations. No motion or decorative imagery. Verify via Qt geometry at nine sizes, contrast tests, and a Maya desktop smoke test.
+The remaining tabs stack collapsible section cards (Qt arrow, click or Space) in a scroll area; each card holds its own two-column form with labels centered on the control height and one shared label width per page (controls start at the same x in every card), and the collapsed state persists per section. Fields grow at compact widths and cap on wide docks. The Measure result shows the rounded value directly on its copy button and confirms copying in the status row. All styling and sizing tokens live in `theme.py`. Use plain text actions, visible keyboard focus, and confirmations for destructive operations. No motion or decorative imagery. Verify via Qt geometry at nine sizes, contrast tests, and a Maya desktop smoke test.
 
 Measure shows a live Size row (World/Local + copy button) refreshed 150 ms after the last selection, transform or mesh edit while the tab is open. Model shows Bevel profile, Width (scene unit suffix), Segments and Depth as one form; edits adjust the last bevel while its mesh is selected. The topology table has Issue, Severity and Count columns, fits all seven issue kinds without scrolling, colors severity with the `error`, `warning` and `muted` tokens, and selects components on click.
 
 Bridge exchange shows Format with a Triangulate checkbox on one row. Export and bake results go to the status row and a History list (six visible rows, newest first, folder on double-click) instead of a modal report; only blocking preflight errors open a report, and warnings ask once.
+
+Clickable controls (buttons, combos, checkboxes, tabs, section headers) show the hand cursor; text fields keep the I-beam. Every control has hover, pressed or open, keyboard focus (accent outline) and disabled states in `theme.py`. XYZ rows use three spin boxes with a 64 px minimum each (`VECTOR_FIELD`).

@@ -291,6 +291,89 @@ def set_pivot(paths, mode="center", axis="y"):
     return len(positions)
 
 
+MIRROR_PLANES = {"World": 2, "Object": 1}  # polyMirrorFace mirrorAxis: world origin or object pivot
+MIRROR_SIDES = {"+ to -": 1, "- to +": 0}   # polyMirrorFace axisDirection: which half is kept and copied
+MIRROR_MERGE_CM = 1e-3
+
+
+def mirror(paths, axis="x", plane="World", side="+ to -"):
+    """Symmetrize each mesh across the plane: cut the other half, mirror the kept half, weld the seam.
+    The polyMirror node stays in history for later tweaks. Returns the mesh count."""
+    meshes = _mesh_paths(paths)
+    ensure_local(meshes, "Mirror")
+    with undo("Mirror"):
+        for path in meshes:
+            cmds.polyMirrorFace(path, mirrorAxis=MIRROR_PLANES[plane], axis=_axis_index(axis),
+                                axisDirection=MIRROR_SIDES[side], mergeMode=1, cutMesh=1,
+                                mergeThreshold=scene_units(MIRROR_MERGE_CM))
+    return len(meshes)
+
+
+def _ladder(count, start):
+    """Chords that split a polygon into parallel quad strips: (position, position) pairs, start..start+count-1.
+    Even sides give only quads; odd sides leave one triangle at the far end."""
+    return [((start + i) % count, (start + count + 1 - i) % count) for i in range(2, (count + 1) // 2)]
+
+
+def _quad_fill(meshes, faces=None):
+    """Split n-gons (all, or only {mesh: face indices}) into quad strips; returns the n-gon count.
+    The start vertex is picked for the shortest total chord length, so strips run across the short side."""
+    chords = []
+    for path in meshes:
+        dag = _dag(path)
+        points = om.MFnMesh(dag).getPoints(om.MSpace.kWorld)
+        polygons = om.MItMeshPolygon(dag)
+        while not polygons.isDone():
+            ids = list(polygons.getVertices())
+            if len(ids) > 4 and (faces is None or polygons.index() in faces.get(path, ())):
+                plans = [_ladder(len(ids), start) for start in range(len(ids))]
+                best = min(plans, key=lambda plan: sum(points[ids[a]].distanceTo(points[ids[b]]) for a, b in plan))
+                chords.append((path, [(ids[a], ids[b]) for a, b in best]))
+            polygons.next()
+    # Splitting through existing vertices keeps vertex IDs, so every chord stays valid.
+    for path, pairs in chords:
+        for a, b in pairs:
+            cmds.polyConnectComponents(f"{path}.vtx[{a}]", f"{path}.vtx[{b}]")
+    return len(chords)
+
+
+def quad_fill(paths):
+    """Turn every n-gon on the selected meshes into quad strips in one Undo step; returns the n-gon count."""
+    meshes = _mesh_paths(paths)
+    ensure_local(meshes, "Quad fill")
+    with undo("Quad fill"):
+        return _quad_fill(meshes)
+
+
+def fill_holes(paths):
+    """Cap open borders with quad strips: selected border edges, or every border of the selected meshes.
+    Returns the hole count."""
+    edges = cmds.filterExpand(cmds.ls(selection=True, long=True) or [], selectionMask=32, fullPath=True) or []
+    meshes = _mesh_paths(sorted({edge.split(".", 1)[0] for edge in edges}) if edges else paths)
+    ensure_local(meshes, "Fill holes")
+    created = {}
+    with undo("Fill holes"):
+        for path in meshes:
+            before = cmds.polyEvaluate(path, face=True)
+            mine = [edge for edge in edges if edge.split(".", 1)[0] in (path, cmds.listRelatives(path, parent=True, fullPath=True)[0])]
+            border = mine or [f"{path}.e[{i}]" for i in _border_edges(path)]
+            if border:
+                cmds.polyCloseBorder(border)
+            created[path] = set(range(before, cmds.polyEvaluate(path, face=True)))
+        _quad_fill(meshes, created)
+    return sum(len(faces) for faces in created.values())
+
+
+def _border_edges(path):
+    edges = om.MItMeshEdge(_dag(path))
+    found = []
+    while not edges.isDone():
+        if edges.onBoundary():
+            found.append(edges.index())
+        edges.next()
+    return found
+
+
 def mirror_duplicate(paths, axis="x"):
     """Duplicate the selected hierarchy and reflect its world matrix through the chosen origin plane."""
     index = _axis_index(axis)
@@ -424,7 +507,7 @@ def _issue(paths, issue):
 
 def fix_issues(paths, issues):
     """Repair the chosen FIXABLE issues on the source meshes in one Undo step; returns {issue: count}.
-    N-gons become quads (triangles where quads do not fit); zero-length edges collapse."""
+    N-gons become parallel quad strips (one triangle on odd sides); zero-length edges collapse."""
     meshes = _mesh_paths(paths)
     ensure_local(meshes, "Fix")
     fixed = {}
@@ -436,16 +519,7 @@ def fix_issues(paths, issues):
             if not components:
                 continue
             if issue == "N-gons":
-                for path in meshes:
-                    faces = [c for c in components if c.startswith(path + ".")]
-                    if not faces:
-                        continue
-                    before = cmds.polyEvaluate(path, face=True)
-                    cmds.polyTriangulate(faces)
-                    # Triangulation keeps each n-gon index for its first triangle and appends the rest.
-                    created = _components(path, "f", range(before, cmds.polyEvaluate(path, face=True)))
-                    cmds.polyQuad(faces + created, angle=30, keepGroupBorder=True, keepTextureBorders=True,
-                                  keepHardEdges=True, worldSpace=True)
+                _quad_fill(meshes)
             else:
                 vertices = cmds.polyListComponentConversion(components, toVertex=True)
                 cmds.polyMergeVertex(vertices, distance=scene_units(SHORT_EDGE_CM))
@@ -499,3 +573,70 @@ def smooth(paths, level=2):
             cmds.setAttr(path + ".displaySmoothMesh", 0)
             cmds.polySmooth(path, divisions=level, subdivisionType=2, osdCreaseMethod=1)
     return len(meshes)
+
+
+COPY_PIVOTS = ("Center", "Min X", "Max X", "Min Y", "Max Y", "Min Z", "Max Z", "Origin", "Object")
+COPY_COUNT_RANGE = (1, 999)
+
+
+def _translation(vector):
+    matrix = om.MMatrix()
+    for column in range(3):
+        matrix.setElement(3, column, vector[column])
+    return matrix
+
+
+def _copy_pivot(transforms, pivot):
+    """World pivot (scene units) shared by all sources; None means each object's own rotate pivot."""
+    if pivot == "Object":
+        return None
+    if pivot == "Origin":
+        return om.MVector()
+    box = cmds.exactWorldBoundingBox(*transforms, calculateExactly=True)
+    point = om.MVector([(box[i] + box[i + 3]) / 2 for i in range(3)])
+    if pivot != "Center":
+        side, axis = pivot.split()
+        index = _axis_index(axis)
+        point[index] = box[index] if side == "Min" else box[index + 3]
+    return point
+
+
+def copy_step(pivot, translate, rotate, scale):
+    """One Copy and Transform step in world space: scale and rotate about pivot, then translate.
+    Copy k gets step^k, so rotation, scale and offset accumulate like Houdini Copy and Transform."""
+    rotation = om.MTransformationMatrix()
+    rotation.setScale((scale, scale, scale), om.MSpace.kTransform)
+    rotation.setRotation(om.MEulerRotation(*(math.radians(value) for value in rotate)))
+    return _translation(-pivot) * rotation.asMatrix() * _translation(pivot + om.MVector(translate))
+
+
+def copy_transform(paths, count, translate=(0, 0, 0), rotate=(0, 0, 0), scale=1.0, pivot="Center",
+                   instance=False, replace=()):
+    """Make count copies of the selected objects, each one step further. replace: copies of an earlier run
+    deleted in the same Undo step (live edit). Returns the new copy paths."""
+    if not COPY_COUNT_RANGE[0] <= count <= COPY_COUNT_RANGE[1]:
+        raise ValueError(f"Copies must be {COPY_COUNT_RANGE[0]} to {COPY_COUNT_RANGE[1]}.")
+    if abs(scale) < 1e-6:
+        raise ValueError("Scale must not be zero.")
+    transforms = _parentmost(_transform_paths(paths))
+    shared = _copy_pivot(transforms, pivot)
+    copies = []
+    with undo("Copy and transform"):
+        stale = [path for path in replace if cmds.objExists(path)]
+        if stale:
+            cmds.delete(stale)
+        for path in transforms:
+            point = shared if shared is not None else om.MVector(cmds.xform(path, query=True, worldSpace=True, rotatePivot=True))
+            step = copy_step(point, translate, rotate, scale)
+            world = om.MMatrix(cmds.xform(path, query=True, worldSpace=True, matrix=True))
+            current = om.MMatrix()
+            for _ in range(count):
+                current = current * step
+                made = cmds.instance(path)[0] if instance else cmds.duplicate(path, returnRootsOnly=True)[0]
+                full = path.rsplit("|", 1)[0] + "|" + made.rsplit("|", 1)[-1]
+                _ensure_settable([full], "translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ",
+                                 "scaleX", "scaleY", "scaleZ")
+                cmds.xform(full, worldSpace=True, matrix=list(world * current))
+                copies.append(full)
+        cmds.select(transforms, replace=True)  # sources stay selected so live edits can rebuild the copies
+    return copies

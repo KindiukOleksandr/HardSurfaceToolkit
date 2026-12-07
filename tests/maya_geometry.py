@@ -119,6 +119,53 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             geometry.live_size("Local", "cm")
 
+    def test_quad_fill_holes_mirror(self):
+        sides = lambda mesh: {len(cmds.polyInfo(face, faceToVertex=True)[0].split(":")[1].split())
+                              for face in cmds.ls(f"{mesh}.f[*]", flatten=True)}
+        cylinder = self.mesh(cmds.polyCylinder(subdivisionsAxis=24)[0])
+        self.assertEqual(geometry.quad_fill([cylinder]), 2)
+        self.assertEqual((cmds.polyEvaluate(cylinder, face=True), sides(cylinder)), (24 + 2 * 11, {4}))
+        odd = self.mesh(cmds.polyCylinder(subdivisionsAxis=7)[0])
+        geometry.quad_fill([odd])
+        self.assertEqual(sides(odd), {3, 4})
+        hollow = cmds.polyCylinder(subdivisionsAxis=12)[0]
+        cmds.delete(f"{hollow}.f[12:13]")
+        cmds.select(hollow)
+        self.assertEqual(geometry.fill_holes([self.mesh(hollow)]), 2)
+        self.assertEqual(sides(hollow), {4})
+        self.assertEqual(geometry.diagnose([self.mesh(hollow)]), [])
+        cmds.undo()
+        self.assertEqual(cmds.polyEvaluate(hollow, face=True), 12)
+        half = cmds.polyCube(subdivisionsX=2)[0]
+        cmds.move(0.3, 0, 0, half)
+        self.assertEqual(geometry.mirror([self.mesh(half)], "x", "World", "+ to -"), 1)
+        box = cmds.exactWorldBoundingBox(half)
+        self.assertAlmostEqual(box[0], -box[3], places=5)
+        self.assertEqual(geometry.diagnose([self.mesh(half)]), [])
+
+    def test_copy_transform(self):
+        cmds.currentUnit(linear="cm")
+        cube = cmds.polyCube(width=2, height=2, depth=2)[0]
+        cmds.move(5, 1, 0, cube)
+        copies = geometry.copy_transform([self.mesh(cube)], 3, (0, 0, 0), (0, 90, 0), 1.0, "Origin")
+        self.assertEqual(len(copies), 3)
+        centers = [cmds.objectCenter(copy) for copy in copies]
+        for center, expected in zip(centers, ((0, 1, -5), (-5, 1, 0), (0, 1, 5))):
+            self.check_vector(center, expected)
+        again = geometry.copy_transform([self.mesh(cube)], 2, (0, 3, 0), (0, 0, 0), 0.5, "Min Y", replace=copies)
+        count = lambda: len(cmds.ls(type="mesh", noIntermediate=True))
+        self.assertEqual(count(), 1 + 2)  # earlier copies replaced, not stacked
+        self.check_vector(cmds.exactWorldBoundingBox(again[0])[1:2], (3,))  # scaled about the bottom, lifted by 3
+        self.check_vector(cmds.exactWorldBoundingBox(again[1])[1:2], (4.5,))  # step applied twice about the fixed pivot
+        self.assertAlmostEqual(cmds.exactWorldBoundingBox(again[1])[4] - cmds.exactWorldBoundingBox(again[1])[1], 0.5)
+        cmds.undo()
+        self.assertEqual(count(), 1 + 3)
+        shared = geometry.copy_transform([self.mesh(cube)], 1, (1, 0, 0), instance=True)
+        self.assertEqual(cmds.listRelatives(shared[0], shapes=True, fullPath=True, allParents=False)[0].rsplit("|", 1)[-1],
+                         self.mesh(cube).rsplit("|", 1)[-1])
+        with self.assertRaises(ValueError):
+            geometry.copy_transform([self.mesh(cube)], 0)
+
     def test_fix_crease_smooth(self):
         cylinder = self.mesh(cmds.polyCylinder(subdivisionsAxis=12)[0])
         triangle = cmds.polyCube()[0]
