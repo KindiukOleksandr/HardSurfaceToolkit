@@ -7,7 +7,7 @@ from maya.api import OpenMaya as om
 from PySide6 import QtCore as Q, QtGui as G, QtWidgets as W
 
 from . import assets
-from .theme import COLUMN_MIN, COLUMN_WIDTHS, GAP, ROW_HEIGHT, SMALL_GAP
+from .theme import COLUMN_MIN, COLUMN_WIDTHS, GAP, PAGE_PAD, ROW_HEIGHT, SMALL_GAP
 
 
 COLUMNS = ("Asset", "Role", "Verts", "Edges", "Faces", "Tris", "UV shells",
@@ -173,6 +173,7 @@ class AssetsPage(W.QWidget):
         if isinstance(state, Q.QByteArray):
             header.restoreState(state)
             self.table.sortByColumn(header.sortIndicatorSection(), header.sortIndicatorOrder())
+        header.setHighlightSections(False)  # after restoreState, which brings it back; selected rows bolded every header
         for column, entry in enumerate(columns.actions(), 1):
             blocker = Q.QSignalBlocker(entry)
             entry.setChecked(str(column) not in hidden)
@@ -210,21 +211,24 @@ class AssetsPage(W.QWidget):
         self.table_stack.addWidget(self.table)
         self.table_stack.addWidget(self.empty)
 
-        summary = W.QFormLayout()
+        self.summary = summary = W.QFormLayout()
         summary.setContentsMargins(0, 0, 0, 0)
         summary.setHorizontalSpacing(GAP)
         summary.setVerticalSpacing(SMALL_GAP)
+        # Maya's style defaults to ExpandingFieldsGrow, which left the elided values at their 0 px size hint.
+        summary.setFieldGrowthPolicy(W.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        summary.setLabelAlignment(Q.Qt.AlignmentFlag.AlignLeft | Q.Qt.AlignmentFlag.AlignVCenter)
         self.totals = {}
         for label in ("Selection", "Details", "Scene"):
             value = ElidedLabel()
             value.setObjectName("hstSecondary")
             value.setTextFormat(Q.Qt.TextFormat.PlainText)
             value.setAlignment(Q.Qt.AlignmentFlag.AlignLeft | Q.Qt.AlignmentFlag.AlignVCenter)
-            summary.addRow(label, value)
+            summary.addRow(W.QLabel(label, objectName="hstSecondary"), value)
             self.totals[label] = value
         layout = W.QVBoxLayout(self)
-        layout.setContentsMargins(GAP, GAP, GAP, GAP)
-        layout.setSpacing(GAP)
+        layout.setContentsMargins(PAGE_PAD, PAGE_PAD, PAGE_PAD, PAGE_PAD)
+        layout.setSpacing(PAGE_PAD)
         layout.addLayout(tools)
         layout.addLayout(actions)
         layout.addWidget(table_area, 1)

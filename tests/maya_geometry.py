@@ -85,6 +85,7 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(originals, ["|part_01", "|part_02"])
         cmds.select(f"{self.mesh(originals[0])}.e[0:1]")
         node = geometry.bevel(0.01, 2, 1.0)
+        self.assertEqual(len(node), 1)
         self.assertEqual(cmds.polyEvaluate(originals[0], face=True), 10)
         self.assertEqual(geometry.bevel_target(node), node)
         geometry.edit_bevel(node, 0.01, 3, 0.5)
@@ -92,10 +93,15 @@ class GeometryTests(unittest.TestCase):
         cmds.undo()
         self.assertEqual(cmds.polyEvaluate(originals[0], face=True), 10)
         cmds.select(originals[1])
-        self.assertIsNone(geometry.bevel_target(node))
+        self.assertEqual(geometry.bevel_target(node), [])
         cmds.undo()  # selection
         cmds.undo()  # bevel
         self.assertEqual(cmds.polyEvaluate(originals[0], face=True), 6)
+        cmds.select(f"{self.mesh(originals[0])}.e[0]", f"{self.mesh(originals[1])}.e[0]")
+        nodes = geometry.bevel(0.01, 1, 1.0)  # edges on two objects used to fail
+        self.assertEqual(len(nodes), 2)
+        geometry.edit_bevel(geometry.bevel_target(nodes), 0.01, 2, 1.0)
+        self.assertEqual([cmds.getAttr(n + ".segments") for n in nodes], [2, 2])
 
     def test_diagnose_and_live_size(self):
         cube, _ = cmds.polyCube(width=2, height=4, depth=6)
@@ -195,6 +201,10 @@ class GeometryTests(unittest.TestCase):
         cmds.select(first + ".f[8]")  # one 8-sided cap
         self.assertEqual(geometry.quad_fill(assets.selection()), 1)
         self.assertEqual(cmds.polyEvaluate(shape, face=True), faces + 2)
+        cmds.polyNormalPerVertex(shape, freezeNormal=True)
+        cmds.select(first + ".vtx[0]")
+        assets.batch(assets.selection(), "Unlock Normals")  # used to unlock the whole mesh
+        self.assertEqual(assets.locked_vertices(shape), set(range(cmds.polyEvaluate(shape, vertex=True))) - {0})
 
     def test_fix_crease_smooth(self):
         cylinder = self.mesh(cmds.polyCylinder(subdivisionsAxis=12)[0])
@@ -202,10 +212,12 @@ class GeometryTests(unittest.TestCase):
         cmds.polyTriangulate(f"{triangle}.f[0]")
         welded = cmds.polyCube()[0]
         cmds.move(*cmds.pointPosition(f"{welded}.vtx[0]"), f"{welded}.vtx[1]", absolute=True)
-        paths = [cylinder, self.mesh(triangle), self.mesh(welded)]
+        twin = cmds.polyCube()[0]  # a second mesh to weld: polyMergeVertex refuses several objects
+        cmds.move(*cmds.pointPosition(f"{twin}.vtx[0]"), f"{twin}.vtx[1]", absolute=True)
+        paths = [cylinder, self.mesh(triangle), self.mesh(welded), self.mesh(twin)]
         kinds = lambda: [issue for issue, _, _ in geometry.diagnose(paths)]
         self.assertEqual(kinds(), ["Zero-length edges", "N-gons"])
-        self.assertEqual(geometry.fix_issues(paths, geometry.FIXABLE), {"N-gons": 2, "Zero-length edges": 1})
+        self.assertEqual(geometry.fix_issues(paths, geometry.FIXABLE), {"N-gons": 2, "Zero-length edges": 2})
         self.assertEqual(kinds(), [])
         self.assertEqual(cmds.polyEvaluate(cylinder, face=True), 22)  # 12-gon caps become 5 quads each
         self.assertEqual(cmds.polyEvaluate(triangle, face=True), 7)  # existing triangles stay

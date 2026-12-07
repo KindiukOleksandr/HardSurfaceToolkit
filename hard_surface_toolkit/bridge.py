@@ -11,7 +11,8 @@ from maya import cmds, mel
 from maya.api import OpenMaya as om
 
 from . import geometry
-from .assets import ROLE_ATTR, ROLES
+from .assets import FACE_MASK, ROLE_ATTR, ROLES, components, dag
+from .units import SCENE_CENTIMETERS_PER_UNIT as CM_PER_UNIT
 
 ID_ATTR = "hstAssetId"
 BAKE_ROLES = ("HP", "LP", "CAGE")
@@ -20,7 +21,7 @@ FBX_SETTINGS = ("FBXResetExport; FBXExportSmoothingGroups -v true; FBXExportHard
                 "FBXExportTangents -v true; FBXExportSmoothMesh -v false; FBXExportInputConnections -v false; "
                 "FBXExportEmbeddedTextures -v false; FBXExportCameras -v false; FBXExportLights -v false;")
 FORMATS = {"OBJ": ("objExport", "OBJexport", ".obj"), "FBX": ("fbxmaya", "FBX export", ".fbx")}
-CM_PER_UNIT = {"mm": .1, "cm": 1., "m": 100., "km": 100000., "in": 2.54, "ft": 30.48, "yd": 91.44, "mi": 160934.4}
+SHORT_ID_LENGTH = 12  # hex characters in package folder, namespace and file suffixes
 
 
 def _shape(path):
@@ -75,9 +76,7 @@ def _atomic(path, data):
 
 
 def _mesh_fn(shape):
-    selected = om.MSelectionList()
-    selected.add(shape)
-    return om.MFnMesh(selected.getDagPath(0))
+    return om.MFnMesh(dag(shape))
 
 
 def _measure(shape):
@@ -143,7 +142,7 @@ def send(paths, directory, role="SRC", file_format="OBJ", triangulate=False):
     root = Path(directory).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     version = uuid.uuid4().hex
-    package = root / ("exchange_" + version[:12])
+    package = root / ("exchange_" + version[:SHORT_ID_LENGTH])
     package.mkdir()
     selection = cmds.ls(selection=True, long=True) or []
     manifest = {"schema": SCHEMA, "version": version, "unit": cmds.currentUnit(query=True, linear=True), "obj_geometry_unit": "cm",
@@ -200,7 +199,7 @@ def receive(manifest_path, exchange_path, role="HP"):
     reports = []
     try:
         for asset, path in zip(assets, files):
-            namespace = "hst_" + uuid.uuid4().hex[:12]
+            namespace = "hst_" + uuid.uuid4().hex[:SHORT_ID_LENGTH]
             plugin = "objExport" if path.suffix.lower() == ".obj" else "fbxmaya"
             if not cmds.pluginInfo(plugin, query=True, loaded=True):
                 cmds.loadPlugin(plugin, quiet=True)
@@ -233,7 +232,7 @@ def receive(manifest_path, exchange_path, role="HP"):
             center_delta = [abs((result_cm[axis + 3] + result_cm[axis])
                                 - (source_cm[axis + 3] + source_cm[axis])) / 2 for axis in range(3)]
             if role == "HP":
-                native = Path(manifest_path).resolve().parent / (asset["id"] + "_HP_" + uuid.uuid4().hex[:12] + ".ma")
+                native = Path(manifest_path).resolve().parent / (asset["id"] + "_HP_" + uuid.uuid4().hex[:SHORT_ID_LENGTH] + ".ma")
                 cmds.select(group, replace=True)
                 cmds.file(str(native), force=True, type="mayaAscii", exportSelected=True, preserveReferences=False)
                 cmds.delete(group)
@@ -411,11 +410,11 @@ def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, trian
             count = cmds.polyEvaluate(snapshot, face=True)
             drop = sorted(set(range(count)) - set(faces))
             if drop:
-                cmds.delete(["{}.f[{}]".format(snapshot, i) for i in drop])
+                cmds.delete(components(snapshot, "f", drop))
             cmds.delete(snapshot, constructionHistory=True)
         # Copy only: the source keeps its topology. Changed topology returns as a full replace.
         if merge:
-            distance = MERGE_DISTANCE_CM / CM_PER_UNIT[cmds.currentUnit(query=True, linear=True)]
+            distance = geometry.scene_units(MERGE_DISTANCE_CM)
             cmds.polyMergeVertex(snapshot, distance=distance, constructionHistory=False)
         if triangulate:
             cmds.polyTriangulate(snapshot, constructionHistory=False)
@@ -473,7 +472,7 @@ def goz_send(paths, launch=True, merge=False, triangulate=False):
 
 def goz_send_piece(launch=True, merge=False, triangulate=False):
     """Send selected faces as separate meshes. They return as new objects next to the source."""
-    faces = cmds.filterExpand(cmds.ls(selection=True, long=True) or [], selectionMask=34, fullPath=True) or []
+    faces = cmds.filterExpand(cmds.ls(selection=True, long=True) or [], selectionMask=FACE_MASK, fullPath=True) or []
     if not faces:
         raise ValueError("Select faces to send as a piece")
     by_shape = {}

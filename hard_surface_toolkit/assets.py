@@ -12,6 +12,9 @@ from maya.api import OpenMaya as om
 ROLES = ("SRC", "HP", "LP", "CAGE")
 ROLE_ATTR = "hstRole"
 ANGLE_AREA_WEIGHTED = 3
+ANGLE_RANGE = (0.0, 180.0)  # degrees: edge smoothing angle and normal tolerance
+EDGE_ANGLE_DEFAULT = 60.0
+EDGE_MASK, FACE_MASK = 32, 34  # cmds.filterExpand selectionMask
 
 
 def dag(path):
@@ -136,7 +139,7 @@ def locked_vertices(path):
 
 def scoped(paths, kind):
     """{mesh path: component indices or None}. A mesh with selected components is limited to them, converted to
-    kind ('e' edges, 'f' faces) like Maya's own tools; None where the whole object is selected."""
+    kind ('vtx' vertices, 'e' edges, 'f' faces) like Maya's own tools; None where the whole object is selected."""
     picked = {}
     items = om.MItSelectionList(om.MGlobal.getActiveSelectionList())
     while not items.isDone():
@@ -147,7 +150,7 @@ def scoped(paths, kind):
                     path.extendToShape()
                 picked.setdefault(path.fullPathName(), []).extend(items.getStrings())
         items.next()
-    flag = {"e": "toEdge", "f": "toFace"}[kind]
+    flag = {"vtx": "toVertex", "e": "toEdge", "f": "toFace"}[kind]
     result = {}
     for path in paths:
         selected = picked.get(path)
@@ -236,7 +239,7 @@ def viewport():
     raise RuntimeError("Open a model viewport first.")
 
 
-def batch(paths, action, angle=60.0):
+def batch(paths, action, angle=EDGE_ANGLE_DEFAULT):
     if not paths:
         raise ValueError("Select at least one mesh.")
     parents = transforms(paths)
@@ -258,14 +261,15 @@ def batch(paths, action, angle=60.0):
     else:
         with undo(action), kept_selection():
             if action in {"Harden", "Soften", "By Angle"}:
-                smoothing = {"Harden": 0.0, "Soften": 180.0, "By Angle": angle}
+                smoothing = {"Harden": ANGLE_RANGE[0], "Soften": ANGLE_RANGE[1], "By Angle": angle}
                 for edges in targets(paths, "e"):  # one call per mesh: polySoftEdge refuses several objects
                     if edges:
                         cmds.polySoftEdge(edges, angle=smoothing[action], constructionHistory=False)
             elif action in {"Unlock Normals", "Lock Normals"}:
                 flag = "unFreezeNormal" if action == "Unlock Normals" else "freezeNormal"
-                for path in paths:
-                    cmds.polyNormalPerVertex(path, **{flag: True})
+                for vertices in targets(paths, "vtx"):  # selected components only, like the other edits
+                    if vertices:
+                        cmds.polyNormalPerVertex(vertices, **{flag: True})
             elif action == "Reverse Normals":
                 for faces in targets(paths, "f"):
                     if faces:

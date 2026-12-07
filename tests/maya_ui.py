@@ -17,7 +17,7 @@ from maya import cmds
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hard_surface_toolkit import assets, bridge, geometry
-from hard_surface_toolkit.theme import BODY_PX, COLORS, LADDER_PX, LADDER_ROW, SECONDARY_PX
+from hard_surface_toolkit.theme import BODY_PX, CARD_PAD, COLORS, FONT_FAMILY, ICONS, TAB_HEIGHT, LADDER_PX, LADDER_ROW, SECONDARY_PX
 from hard_surface_toolkit.ui import Toolkit
 
 
@@ -32,10 +32,14 @@ def contrast(foreground, background):
 
 def run():
     app = APP
-    for foreground, background in (("text", "selected"), ("muted", "canvas"),
-                                   ("text", "stripe"), ("primary_text", "primary"),
-                                   ("warning", "surface"), ("error", "surface")):
-        assert contrast(COLORS[foreground], COLORS[background]) >= 7.0, (foreground, background)
+    # Maya palette (decided 2026-12-07): selection and primary keep Maya's own Highlight contrast (3.9:1); text AA+.
+    for foreground, background, minimum in (("text", "selected", 3.4), ("muted", "canvas", 4.5),
+                                            ("text", "stripe", 7.0), ("primary_text", "primary", 3.9),
+                                            ("text", "control", 4.5), ("text", "field", 7.0),
+                                            ("warning", "surface", 7.0), ("error", "surface", 7.0),
+                                            ("axis_x", "field", 4.5), ("axis_y", "field", 4.5), ("axis_z", "field", 4.5),
+                                            ("axis_text", "axis_x", 4.5), ("axis_text", "axis_y", 4.5), ("axis_text", "axis_z", 4.5)):
+        assert contrast(COLORS[foreground], COLORS[background]) >= minimum, (foreground, background)
     with TemporaryDirectory() as folder:
         settings = QtCore.QSettings(str(Path(folder) / "ui.ini"), QtCore.QSettings.Format.IniFormat)
         cube = cmds.polyCube(name="box_LP")[0]
@@ -44,11 +48,49 @@ def run():
         widget.show()
         page = widget.assets
         try:
+            assert widget.font().family() == FONT_FAMILY, widget.font().family()
+            for name, color in (("chevron_down.svg", COLORS["muted"]), ("justify_min_on.svg", COLORS["axis_text"])):
+                svg = (Path(ICONS) / name).read_text(encoding="utf-8")
+                assert f'fill="{color}"' in svg and "viewBox=\"0 0 16 16\"" in svg, (name, svg)
+            places = set()  # switching tabs must not move the cards (scroll gutter reserved even when nothing scrolls)
+            for index in range(1, widget.tabs.count()):
+                widget.tabs.setCurrentIndex(index)
+                app.processEvents()
+                card = next((c for c in widget.tabs.currentWidget().findChildren(QtWidgets.QFrame) if c.objectName() == "hstCard"), None)
+                if card is not None:  # Tools has an icon grid, no cards
+                    left = card.mapTo(widget.tabs, QtCore.QPoint(0, 0)).x()
+                    places.add((left, card.width()))
+                    assert left == widget.tabs.width() - left - card.width(), (index, left, card.width())  # even side gaps
+            assert len(places) == 1, places
+            widths = set()  # the selected tab must not change any tab width (no bar shift on switch)
+            for index in range(widget.tabs.count()):
+                widget.tabs.setCurrentIndex(index)
+                app.processEvents()
+                widths.add(tuple(widget.tabs.tabBar().tabRect(t).width() for t in range(widget.tabs.count())))
+            assert len(widths) == 1, widths
+            widget.tabs.setCurrentIndex(1)
+            app.processEvents()
+            header = next(b for b in widget.findChildren(QtWidgets.QToolButton) if b.objectName() == "hstSection" and b.isVisible())
+            assert header.width() >= header.parentWidget().contentsRect().width() - 2 * CARD_PAD, (header.width(), header.parentWidget().width())
+            assert widget.tabs.tabBar().tabRect(0).height() >= TAB_HEIGHT, widget.tabs.tabBar().tabRect(0)
+            widget.tabs.setCurrentIndex(0)
             for _ in range(4):
                 app.processEvents()
                 page._tick()
             assert page.model.rowCount() == 2
             assert {row.role for row in page.model.rows} == {"LP", "HP"}
+            assert page.summary.fieldGrowthPolicy() == QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+            assert all(value.width() > 100 and value.text() for value in page.totals.values()), [(v.width(), v.text()) for v in page.totals.values()]
+            def text_start(row):  # first light (text) pixel of a row: selection must not shift it
+                image, top = page.table.viewport().grab().toImage(), page.table.rowViewportPosition(row)
+                return min(x for x in range(200) for y in range(top + 4, top + page.table.rowHeight(row) - 4)
+                           if QtGui.QColor(image.pixel(x, y)).lightness() > 180)
+            plain_start = text_start(0)
+            page.table.selectRow(0)
+            app.processEvents()
+            assert text_start(0) == plain_start and not page.table.horizontalHeader().highlightSections(), (text_start(0), plain_start)
+            page.table.clearSelection()
+            app.processEvents()
             box, sculpt = [row.path for row in page.model.rows]
             assert page.model.rows[0].basic == (8, 12, 6, 12)
             assert page.model.rows[0].detail == (None,) * 4
@@ -134,6 +176,8 @@ def run():
                                  for button in page.quick_actions]
                         assert all(content.rect().contains(rect) for rect in rects), (width, rects)
                         assert all(not a.intersects(b) for i, a in enumerate(rects) for b in rects[i + 1:])
+                    elif content is widget.tools:
+                        assert content.grid.horizontalScrollBar().maximum() == 0, (width, "tools grid wraps")
                     else:
                         assert content.horizontalScrollBar().maximum() == 0, (
                             width, height, tab, content.horizontalScrollBar().maximum(),
@@ -164,6 +208,11 @@ def run():
             assert widget.live_timer.isActive(), "transform edit must schedule a live size refresh"
             widget._refresh_size()
             assert widget.size_result.text() == "2.0 × 1.0 × 1.0 cm", widget.size_result.text()
+            assert all(f"color:{COLORS[f'axis_{a}']}" in widget.size_result.label.text() for a in "xyz"), widget.size_result.label.text()
+            vectors = widget.findChildren(QtWidgets.QDoubleSpinBox, "hstVector")
+            assert vectors and all(v.property("axis") in ("X", "Y", "Z") for v in vectors)
+            axis_thumbs = [b for b in widget.findChildren(QtWidgets.QPushButton) if b.property("axis")]
+            assert {b.property("axis") for b in axis_thumbs} == {"X", "Y", "Z"} and len(axis_thumbs) >= 6 * 3, len(axis_thumbs)
             QtTest.QTest.mouseClick(widget.size_result, QtCore.Qt.MouseButton.LeftButton)
             assert app.clipboard().text() == widget.size_result.text()
             cmds.select(clear=True)
@@ -177,10 +226,10 @@ def run():
             faces = cmds.polyEvaluate(cube, face=True)
             widget._run(lambda: next(b for b in widget.tabs.currentWidget().findChildren(QtWidgets.QPushButton)
                                      if b.text() == "Bevel").click())
-            assert widget.bevel_node and cmds.polyEvaluate(cube, face=True) > faces, widget.status.text()
+            assert widget.bevel_nodes and cmds.polyEvaluate(cube, face=True) > faces, widget.status.text()
             cmds.select(cube)
             widget.bevel_segments.setValue(widget.bevel_segments.value() + 1)
-            assert cmds.getAttr(widget.bevel_node + ".segments") == widget.bevel_segments.value(), widget.status.text()
+            assert cmds.getAttr(widget.bevel_nodes[0] + ".segments") == widget.bevel_segments.value(), widget.status.text()
             cmds.select("renamed_HP")
             widget._run(widget._check_topology)
             assert widget.issues.item(0, 0).text() == "No issues found", widget.status.text()
@@ -228,11 +277,13 @@ def run():
                     kind, point, point, button, middle, QtCore.Qt.KeyboardModifier.NoModifier))
 
             mouse(events.MouseButtonPress, 100, 100)
+            still = widget.ladder.popup.geometry()
             assert widget.ladder.popup.isVisible() and [l.text().split()[0] for l in widget.ladder.labels] == ["100", "10", "1", "0.1"]
             mouse(events.MouseMove, 100 + LADDER_PX * 5, 100, none)
             assert turn_x.value() == 5, turn_x.value()
             mouse(events.MouseMove, 100 + LADDER_PX * 5, 100 - LADDER_ROW, none)
             mouse(events.MouseMove, 100 + LADDER_PX * 7, 100 - LADDER_ROW, none)
+            assert widget.ladder.popup.geometry() == still, (widget.ladder.popup.geometry(), still)  # ladder never resizes
             mouse(events.MouseButtonRelease, 100 + LADDER_PX * 7, 100 - LADDER_ROW)
             assert turn_x.value() == 25 and not widget.ladder.popup.isVisible(), turn_x.value()
             # Unreal-style reset arrow: shown only while a field in its row differs from the default.
@@ -352,6 +403,13 @@ def run():
             assert reports and "LP or CAGE without UVs" in reports[0] and widget.history.count() == 1, widget.status.text()
             settings.sync()
             again = Toolkit(settings=settings, watch=False)
+            again.tools.dock.setChecked(True)
+            again.show()
+            app.processEvents()
+            strip_right = again.tools.strip.mapTo(again, QtCore.QPoint(again.tools.strip.width(), 0)).x()
+            assert again.status.mapTo(again, QtCore.QPoint(0, 0)).x() >= strip_right, "status row under the docked strip"
+            again.tools.dock.setChecked(False)
+            assert not again.assets.table.horizontalHeader().highlightSections()  # survives the restored header state
             assert again.history.count() == 1 and again.history.item(0).data(QtCore.Qt.ItemDataRole.UserRole)
             again.deleteLater()
             settings.sync()

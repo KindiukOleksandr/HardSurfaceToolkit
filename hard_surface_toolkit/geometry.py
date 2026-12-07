@@ -2,18 +2,18 @@
 
 import math
 import re
-from collections import defaultdict
 
 import maya.api.OpenMaya as om
 from maya import cmds
 
-from .assets import components as _components, ensure_local, kept_selection, scoped as _scoped, shape_paths as _shape_paths, undo
+from .assets import EDGE_MASK, components as _components, dag as _dag, ensure_local, kept_selection, scoped as _scoped, shape_paths as _shape_paths, undo
 from .units import from_centimeters, parse_length
 
 
 BEVEL_PROFILES = {"Chamfer": (1, 1.0), "Soft": (2, 1.0), "Round": (4, 1.0)}  # segments, depth
 BEVEL_DEPTH_RANGE = (-1.0, 1.0)
 BEVEL_SEGMENT_RANGE = (1, 32)
+BEVEL_WIDTH_DEFAULT_CM = 0.1
 _DEGENERATE_LENGTH_CM = 1e-10
 ZERO_AREA_CM2 = 1e-8
 SHORT_EDGE_CM = 1e-5
@@ -22,8 +22,11 @@ ISSUES = {"Non-manifold edges": "Error", "Non-manifold vertices": "Error", "Lami
           "Zero-area faces": "Error", "Zero-length edges": "Warning", "N-gons": "Warning", "Open borders": "Info"}
 FIXABLE = ("N-gons", "Zero-length edges")  # diagnose() kinds fix_issues() repairs, in repair order
 CREASE_ANGLE_RANGE = (1.0, 179.0)
+CREASE_ANGLE_DEFAULT = 30.0
+_SHARP_EPSILON_RADIANS = 1e-6
 CREASE_LEVEL_RANGE = (0.0, 10.0)  # Maya crease: 10 and above is fully sharp
 SMOOTH_LEVEL_RANGE = (1, 4)
+SMOOTH_LEVEL_DEFAULT = 2
 _TRANSFORM_AXES = "xyz"
 
 
@@ -32,12 +35,6 @@ def _axis_index(axis):
     if len(axis) != 1 or axis not in _TRANSFORM_AXES:
         raise ValueError("Choose X, Y, or Z.")
     return _TRANSFORM_AXES.index(axis)
-
-
-def _dag(path):
-    selection = om.MSelectionList()
-    selection.add(path)
-    return selection.getDagPath(0)
 
 
 def _mesh_paths(paths):
@@ -158,9 +155,7 @@ def edge_angle():
 
 def surface_area(paths=(), unit="cm"):
     """Measure selected polygon faces, or all faces on the indicated meshes, in square units."""
-    faces = defaultdict(list)
-    for path, index in _active_components(om.MFn.kMeshPolygonComponent):
-        faces[path].append(index)
+    faces = _by_mesh(_active_components(om.MFn.kMeshPolygonComponent))
     area = 0.0
     for path in faces or _mesh_paths(paths):
         polygons = om.MItMeshPolygon(_dag(path))
@@ -229,36 +224,50 @@ def fit_size(paths, axis, target, unit="cm"):
     return factor
 
 
+def _by_mesh(pairs):
+    """{path: [indices]} from (path, index) pairs, in first-seen order."""
+    grouped = {}
+    for path, index in pairs:
+        grouped.setdefault(path, []).append(index)
+    return grouped
+
+
 def bevel(width, segments, depth):
-    """Bevel selected edges with an absolute world-space width in scene units. Return the polyBevel3 node."""
+    """Bevel selected edges with an absolute world-space width in scene units, one polyBevel3 per mesh
+    (Maya refuses several objects in one call). Return the node names."""
     edges = _active_components(om.MFn.kMeshEdgeComponent)
     if not edges:
         raise ValueError("Select polygon edges to bevel.")
     if width <= 0:
         raise ValueError("Bevel width must be greater than zero.")
-    components = [f"{path}.e[{index}]" for path, index in edges]
-    with undo("Bevel"):
-        return cmds.polyBevel3(*components, offsetAsFraction=False, offset=width, segments=segments,
-                               depth=depth, worldSpace=True, constructionHistory=True)[0]
+    with undo("Bevel"), kept_selection():
+        return [cmds.polyBevel3(_components(path, "e", indices), offsetAsFraction=False, offset=width,
+                                segments=segments, depth=depth, worldSpace=True, constructionHistory=True)[0]
+                for path, indices in _by_mesh(edges).items()]
 
 
-def bevel_target(node):
-    """The bevel node if it still exists and drives a selected mesh, else None."""
-    if not node or not cmds.objExists(node) or cmds.nodeType(node) != "polyBevel3":
-        return None
+def bevel_target(nodes):
+    """The bevel nodes that still exist and drive a selected mesh; empty when none."""
     selected = set(cmds.ls(selection=True, objectsOnly=True, long=True) or [])
-    meshes = cmds.ls(cmds.listHistory(node, future=True) or [], type="mesh", long=True) or []
-    return node if any(mesh in selected or mesh.rsplit("|", 1)[0] in selected for mesh in meshes) else None
+    alive = []
+    for node in nodes or ():
+        if not cmds.objExists(node) or cmds.nodeType(node) != "polyBevel3":
+            continue
+        meshes = cmds.ls(cmds.listHistory(node, future=True) or [], type="mesh", long=True) or []
+        if any(mesh in selected or mesh.rsplit("|", 1)[0] in selected for mesh in meshes):
+            alive.append(node)
+    return alive
 
 
-def edit_bevel(node, width, segments, depth):
+def edit_bevel(nodes, width, segments, depth):
     if width <= 0:
         raise ValueError("Bevel width must be greater than zero.")
     with undo("Edit bevel"):
-        cmds.setAttr(node + ".offset", width)
-        cmds.setAttr(node + ".segments", segments)
-        cmds.setAttr(node + ".depth", depth)
-    return node
+        for node in nodes:
+            cmds.setAttr(node + ".offset", width)
+            cmds.setAttr(node + ".segments", segments)
+            cmds.setAttr(node + ".depth", depth)
+    return nodes
 
 
 def align(paths, justify):
@@ -362,7 +371,7 @@ def quad_fill(paths):
 def fill_holes(paths):
     """Cap open borders with quad strips: selected border edges, or every border of the selected meshes.
     Returns the hole count."""
-    edges = cmds.filterExpand(cmds.ls(selection=True, long=True) or [], selectionMask=32, fullPath=True) or []
+    edges = cmds.filterExpand(cmds.ls(selection=True, long=True) or [], selectionMask=EDGE_MASK, fullPath=True) or []
     meshes = _mesh_paths(sorted({edge.split(".", 1)[0] for edge in edges}) if edges else paths)
     ensure_local(meshes, "Fill holes")
     created = {}
@@ -534,13 +543,16 @@ def fix_issues(paths, issues):
                 continue
             if issue == "N-gons":
                 _quad_fill(meshes)
-            else:
-                vertices = cmds.polyListComponentConversion(components, toVertex=True)
-                cmds.polyMergeVertex(vertices, distance=scene_units(SHORT_EDGE_CM))
+            else:  # one merge per mesh: polyMergeVertex refuses several objects
+                for path in meshes:
+                    mine = [item for item in components if item.split(".", 1)[0] == path]
+                    if mine:
+                        cmds.polyMergeVertex(cmds.polyListComponentConversion(mine, toVertex=True),
+                                             distance=scene_units(SHORT_EDGE_CM))
     return fixed
 
 
-def crease_by_angle(paths, angle=30.0, level=CREASE_LEVEL_RANGE[1]):
+def crease_by_angle(paths, angle=CREASE_ANGLE_DEFAULT, level=CREASE_LEVEL_RANGE[1]):
     """Crease every edge whose faces meet sharper than angle (degrees); clear creases on the other edges.
     Works on the selected edges (faces and vertices convert to edges) or the whole selected object.
     Returns the creased edge count."""
@@ -558,7 +570,7 @@ def crease_by_angle(paths, angle=30.0, level=CREASE_LEVEL_RANGE[1]):
             if allowed is None or edges.index() in allowed:
                 faces = edges.getConnectedFaces()
                 sharp_edge = len(faces) == 2 and mesh.getPolygonNormal(faces[0], om.MSpace.kWorld).angle(
-                    mesh.getPolygonNormal(faces[1], om.MSpace.kWorld)) > limit + 1e-6
+                    mesh.getPolygonNormal(faces[1], om.MSpace.kWorld)) > limit + _SHARP_EPSILON_RADIANS
                 (indices if sharp_edge else rest).append(edges.index())
             edges.next()
         sharp.append((path, indices, rest))
@@ -571,7 +583,7 @@ def crease_by_angle(paths, angle=30.0, level=CREASE_LEVEL_RANGE[1]):
     return sum(len(indices) for _, indices, _ in sharp)
 
 
-def smooth_preview(paths, level=2):
+def smooth_preview(paths, level=SMOOTH_LEVEL_DEFAULT):
     """Toggle Maya smooth mesh preview (key 3) at level; creases shape it. Returns True when now on."""
     meshes = _mesh_paths(paths)
     on = not any(cmds.getAttr(path + ".displaySmoothMesh") for path in meshes)
@@ -582,7 +594,7 @@ def smooth_preview(paths, level=2):
     return on
 
 
-def smooth(paths, level=2):
+def smooth(paths, level=SMOOTH_LEVEL_DEFAULT):
     """Subdivide with OpenSubdiv Catmull-Clark, keeping creases; turns the preview off. Selected faces only, or
     the whole selected object. Returns mesh count."""
     meshes = _mesh_paths(paths)
@@ -596,6 +608,10 @@ def smooth(paths, level=2):
 
 
 COPY_COUNT_RANGE = (1, 999)
+COPY_COUNT_DEFAULT = 4
+COPY_MOVE_RANGE = (-1e6, 1e6)  # scene units
+COPY_ROTATE_RANGE = (-360.0, 360.0)
+COPY_SCALE_RANGE = (0.001, 1000.0)  # magnitude; negative mirrors
 
 
 def _translation(vector):
@@ -634,8 +650,8 @@ def copy_transform(paths, count, translate=(0, 0, 0), rotate=(0, 0, 0), scale=1.
     while the offset still steps. Returns the new copy paths."""
     if not COPY_COUNT_RANGE[0] <= count <= COPY_COUNT_RANGE[1]:
         raise ValueError(f"Copies must be {COPY_COUNT_RANGE[0]} to {COPY_COUNT_RANGE[1]}.")
-    if abs(scale) < 1e-6:
-        raise ValueError("Scale must not be zero.")
+    if not COPY_SCALE_RANGE[0] <= abs(scale) <= COPY_SCALE_RANGE[1]:
+        raise ValueError(f"Scale must be {COPY_SCALE_RANGE[0]:g} to {COPY_SCALE_RANGE[1]:g}.")
     transforms = _parentmost(_transform_paths(paths))
     shared = _copy_pivot(transforms, pivot, justify)
     copies = []

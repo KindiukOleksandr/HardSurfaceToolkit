@@ -5,7 +5,10 @@ import re
 from fractions import Fraction
 
 
-CENTIMETERS_PER_UNIT = {"in": 2.54, "cm": 1.0, "mm": 0.1}
+# Every Maya linear unit (cmds.currentUnit names); display choices are the subset below.
+SCENE_CENTIMETERS_PER_UNIT = {"mm": 0.1, "cm": 1.0, "m": 100.0, "km": 100000.0,
+                              "in": 2.54, "ft": 30.48, "yd": 91.44, "mi": 160934.4}
+CENTIMETERS_PER_UNIT = {key: SCENE_CENTIMETERS_PER_UNIT[key] for key in ("in", "cm", "mm")}
 _UNIT_ALIASES = {
     '"': "in", "inch": "in", "inches": "in",
     "centimeter": "cm", "centimeters": "cm",

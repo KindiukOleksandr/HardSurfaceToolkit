@@ -24,7 +24,7 @@ def setup():
             widget.assets.shutdown()
         if cmds.workspaceControl(active_dock.CONTROL, exists=True):
             cmds.deleteUI(active_dock.CONTROL)
-        for name in ("units", "assets", "normals", "geometry", "bridge", "theme", "table", "ui", "dock"):
+        for name in ("units", "assets", "normals", "geometry", "bridge", "theme", "ladder", "table", "tools", "ui", "dock"):
             loaded = sys.modules.get(f"{prefix}.{name}")
             if loaded is not None:
                 reload(loaded)

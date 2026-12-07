@@ -8,6 +8,7 @@ Read `README.md`, `DESIGN.md` for UI changes, and the latest entry in `SESSION_L
 | `hard_surface_toolkit/normals.py` | Smart Unlock analysis, transaction and shading drift |
 | `hard_surface_toolkit/geometry.py`, `units.py` | Measure and Model operations |
 | `hard_surface_toolkit/bridge.py` | Manual exchange, version manifests, pairing and references |
+| `hard_surface_toolkit/tools.py` | Tools tab: copied shelf buttons, run, reorder, add, remove, icon size |
 | `hard_surface_toolkit/ui.py`, `theme.py`, `dock.py`, installer | UI, design tokens, workspace restore, preferences and Shelf |
 | `README.md` / `DESIGN.md` / `SESSION_LOG.md` | User workflow / UI design / verification and limits (older log rows: `docs/archive/`) |
 

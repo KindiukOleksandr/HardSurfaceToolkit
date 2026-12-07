@@ -30,15 +30,15 @@ runpy.run_path(r"F:\Modeling\scripts\HardSurfaceToolkit\InstallHardSurfaceToolki
 
 ## Вкладки
 
-Вкладки йдуть у порядку роботи: **Assets** (меші сцени), **Model** (змінює форму меша), **Arrange** (рухає, копіює й масштабує цілі об'єкти), **Measure** (тільки вимірює), **Bridge** (обмін з ZBrush і бейкерами). Кожна секція є карткою, яку можна згорнути.
+Вкладки йдуть у порядку роботи: **Assets** (меші сцени), **Model** (змінює форму меша), **Arrange** (рухає, копіює й масштабує цілі об'єкти), **Measure** (тільки вимірює), **Bridge** (обмін з ZBrush і бейкерами), **Tools** (твої кнопки з полиць Maya). Кожна секція є карткою, яку можна згорнути.
 
 Числові поля: затисніть **середню кнопку миші** на полі, рухайте вгору чи вниз, щоб вибрати крок (100, 10, 1, 0.1...), і тягніть вліво-вправо, щоб змінити значення, як ladder у Houdini. Стрілка скидання в кінці рядка з'являється, коли значення відрізняється від типового, і повертає його. Колесо миші змінює поле чи список лише після кліку в нього, інакше прокручує сторінку.
 
 ### Model
 
-Дії над ребрами й гранями (**Harden / Soften / By Angle**, **Reverse**, **Crease**, **Smooth**, **Quad fill**) працюють лише з виділеними компонентами, якщо вони є (грані й вершини конвертуються в ребра, як у Maya), а з цілим мешем лише тоді, коли виділено об'єкт. Після дії виділення лишається тим самим.
+Дії над ребрами й гранями (**Harden / Soften / By Angle**, **Reverse**, **Crease**, **Smooth**, **Quad fill**, **Lock / Unlock Normals**) працюють лише з виділеними компонентами, якщо вони є (компоненти конвертуються в ребра, грані чи вершини, як у Maya), а з цілим мешем лише тоді, коли виділено об'єкт. Після дії виділення лишається тим самим.
 
-- **Edges → Bevel** робить фаску на виділених ребрах з абсолютною шириною у світових одиницях сцени. **Chamfer / Soft / Round** задають Segments і Depth. Поки меш із цим bevel виділено, зміна Width, Segments чи Depth редагує той самий вузол polyBevel3. Кожна зміна скасовується через Undo.
+- **Edges → Bevel** робить фаску на виділених ребрах з абсолютною шириною у світових одиницях сцени, також на кількох об'єктах одразу (по одному polyBevel3 на меш). **Chamfer / Soft / Round** задають Segments і Depth. Поки меш із цим bevel виділено, зміна Width, Segments чи Depth редагує ті самі вузли polyBevel3. Кожна зміна скасовується через Undo.
 - **Subdivision**: **Crease** ставить crease на ребра, де грані сходяться гостріше за **Crease angle**, і знімає його з решти. **Sharpness** задає, скільки рівнів subdivision ребро лишається гострим (10 означає повністю гостре). **Smooth → Preview** вмикає або вимикає smooth preview (як клавіша 3), **Apply** робить OpenSubdiv smooth з урахуванням crease на рівні **Smooth level**.
 - **Topology → Check** показує тип проблеми, severity і кількість: non-manifold ребра та вершини, lamina і zero-area грані (Error), zero-length ребра й n-gons (Warning), відкриті межі (Info). Клік по рядку виділяє ці компоненти. **Fix** ділить n-gons на паралельні смуги квадів (на непарній кількості сторін лишається один трикутник) і зварює zero-length ребра. **Fill Holes** закриває виділені border-ребра (або всі дірки виділених мешів) такими ж смугами. Смуги йдуть поперек короткої сторони. Non-manifold, lamina і zero-area правляться вручну. На меші з 250k граней перевірка триває близько 0.4 с.
 - **Normals**: **Harden**, **Soften**, **By Angle** задають hard/soft для всіх ребер виділених мешів; **Reverse** розвертає грані; **Weighted** вмикає Angle and Area Weighted нормалі.
@@ -79,6 +79,10 @@ runpy.run_path(r"F:\Modeling\scripts\HardSurfaceToolkit\InstallHardSurfaceToolki
 
 GoZ перевірено в mayapy через `gozMaya.mll` (ZBrush 2027.0.1): експорт, повернення на місце в cm і mm, зміна топології, Undo/Redo, шматок з граней. Живий цикл Maya → ZBrush → Maya з кнопкою GoZ у ZBrush ще не перевірено.
 
+## Tools
+
+Під час першого запуску вкладка копіює всі кнопки з полиці **Custom**. Клік запускає кнопку, як на полиці, подвійний клік запускає її дію на подвійний клік. Іконки переставляються перетягуванням. Кнопку з будь-якої полиці Maya можна перетягнути у вкладку (середньою кнопкою миші, як між полицями), вона скопіюється в місце, куди її кинули. **Delete** або **Remove** у контекстному меню прибирає вибрані, **Add** додає кнопку або цілу полицю. Maya заповнює полицю лише після першого відкриття її вкладки, тому невідкриті полиці в **Add** неактивні. Повзунок **Icon size** змінює масштаб. **Dock to side** показує ті самі інструменти колонкою зліва від усіх вкладок, з прокруткою, для швидкого доступу; **Undock** у її контекстному меню прибирає колонку. З колонкою мінімальна ширина панелі більша на її ширину. Тулкіт зберігає копії кнопок у своїх налаштуваннях і не змінює полиці Maya.
+
 ## Перевірки
 
 З кореня пакета, з `mayapy` Maya 2026 і окремим `MAYA_APP_DIR`:
@@ -91,8 +95,9 @@ mayapy tests/maya_bridge.py
 $env:QT_QPA_PLATFORM = 'offscreen'
 mayapy tests/maya_ui.py
 mayapy tests/maya_assets.py
+mayapy tests/maya_tools.py
 ```
 
 Оригінал `UnlockNormals.py`, Buliarca Cristian, 2013, використано як функціональний референс. Реалізація Smart Unlock використовує Maya API та пакетні команди Maya. [Autodesk: PySide6](https://help.autodesk.com/cloudhelp/2026/ENU/Maya-DEVHELP/files/Maya-Python-API/Maya_DEVHELP_Maya_Python_API_Working_with_PySide_in_Maya_html.html) · [Autodesk: workspaceControl](https://help.autodesk.com/cloudhelp/2026/ENU/Maya-Tech-Docs/CommandsPython/workspaceControl.html)
 
-Ліцензія: [MIT](LICENSE).
+Ліцензія: [MIT](LICENSE). Іконки: GNOME Project, Adwaita icon theme ([LGPL-3 / CC-BY-SA-3](hard_surface_toolkit/icons/adwaita/COPYING), [gnome.org](https://www.gnome.org)). Шрифт: Adwaita Sans ([OFL-1.1](hard_surface_toolkit/fonts/LICENSE)).

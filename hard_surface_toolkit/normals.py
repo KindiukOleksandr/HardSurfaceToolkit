@@ -6,22 +6,22 @@ state, and deliberately leaves existing construction history connected.
 
 from dataclasses import dataclass
 import math
-import uuid
 
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
 
+from .assets import ANGLE_RANGE, components, dag as _dag, kept_selection, undo
+
 
 _NUMERIC_EPSILON = 1e-12
 _DRIFT_EPSILON_DEGREES = 1e-3
+TOLERANCE_DEFAULT = 1.0  # degrees
 
 
 def _mesh(path):
     if not isinstance(path, str) or not path.startswith("|") or "." in path:
         raise ValueError("Use a full polygon mesh shape path.")
-    selection = om.MSelectionList()
-    selection.add(path)
-    dag = selection.getDagPath(0)
+    dag = _dag(path)
     if not dag.node().hasFn(om.MFn.kMesh):
         raise ValueError("Expected a polygon mesh shape: " + path)
     if dag.isInstanced():
@@ -81,8 +81,8 @@ class Plan:
 def analyze(path: str, tolerance_degrees: float) -> Plan:
     """Compare the two incident face normals at both endpoints of each edge."""
     tolerance = float(tolerance_degrees)
-    if not math.isfinite(tolerance) or not 0 <= tolerance <= 180:
-        raise ValueError("Normal tolerance must be between 0 and 180 degrees.")
+    if not math.isfinite(tolerance) or not ANGLE_RANGE[0] <= tolerance <= ANGLE_RANGE[1]:
+        raise ValueError(f"Normal tolerance must be between {ANGLE_RANGE[0]:g} and {ANGLE_RANGE[1]:g} degrees.")
     snapshot = _snapshot(path)
     counts, vertices, normals = snapshot[:3]
     face_normals = {}
@@ -120,24 +120,6 @@ def analyze(path: str, tolerance_degrees: float) -> Plan:
                 tuple(nonmanifold), snapshot)
 
 
-def _edge_components(path, edges):
-    """Compress sorted edge ids into ranges for one native command per state."""
-    if not edges:
-        return []
-    components = []
-    start = previous = edges[0]
-    for edge in edges[1:]:
-        if edge == previous + 1:
-            previous = edge
-            continue
-        suffix = str(start) if start == previous else f"{start}:{previous}"
-        components.append(f"{path}.e[{suffix}]")
-        start = previous = edge
-    suffix = str(start) if start == previous else f"{start}:{previous}"
-    components.append(f"{path}.e[{suffix}]")
-    return components
-
-
 def apply(plans: list) -> str:
     """Unlock/rebuild all analyzed meshes as one undo step, or roll back on error.
 
@@ -147,26 +129,20 @@ Live input history is retained and receives normal/smoothing history nodes.
 """
     if not plans:
         raise ValueError("Analyze at least one polygon mesh first.")
-    if not cmds.undoInfo(query=True, state=True):
-        raise RuntimeError("Enable Maya Undo before applying Smart Unlock.")
     paths = [plan.path for plan in plans]
     if len(set(paths)) != len(paths):
         raise ValueError("A mesh appears more than once in the plan.")
     for plan in plans:
         if _snapshot(plan.path) != plan.snapshot:
             raise RuntimeError("Mesh changed after analysis. Analyze again: " + plan.path)
-    chunk = "SmartUnlock_" + uuid.uuid4().hex
     reports = []
-    selection = cmds.ls(selection=True, long=True) or []
-    cmds.undoInfo(openChunk=True, chunkName=chunk)
-    try:
+    with undo("Smart Unlock"), kept_selection():
         for plan in plans:
             cmds.polyNormalPerVertex(plan.path, unFreezeNormal=True)
             cmds.polySetToFaceNormal(plan.path, setUserNormal=False)
-            for edges, angle in ((plan.soft_edges, 180), (plan.hard_edges, 0)):
-                components = _edge_components(plan.path, edges)
-                if components:
-                    cmds.polySoftEdge(components, angle=angle, constructionHistory=True)
+            for edges, angle in ((plan.soft_edges, ANGLE_RANGE[1]), (plan.hard_edges, ANGLE_RANGE[0])):
+                if edges:
+                    cmds.polySoftEdge(components(plan.path, "e", edges), angle=angle, constructionHistory=True)
             # Native commands can replace evaluated mesh data; reacquire handles.
             result = _snapshot(plan.path)
             if result[:2] != plan.snapshot[:2] or result[5] != plan.snapshot[5]:
@@ -190,13 +166,4 @@ Live input history is retained and receives normal/smoothing history nodes.
                 f"{changed}/{len(drift)} changed above {_DRIFT_EPSILON_DEGREES:g} degrees. "
                 f"Preserved {len(preserved)} border/non-manifold edge states."
             )
-        cmds.select(selection, replace=True) if selection else cmds.select(clear=True)
-    except Exception:
-        cmds.undoInfo(closeChunk=True)
-        # An empty chunk must never undo the user's preceding operation.
-        if cmds.undoInfo(query=True, undoName=True) == chunk:
-            cmds.undo()
-        raise
-    else:
-        cmds.undoInfo(closeChunk=True)
     return "\n".join(reports) + "\nUndo once to restore all original normals and smoothing."

@@ -1,6 +1,7 @@
 """Dock content and toolkit actions."""
 
 from datetime import datetime
+import html
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,8 @@ from . import assets, bridge, geometry, normals, units
 from maya.api import OpenMaya as om
 
 from .table import AssetsPage, release_callbacks
-from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, CONTROL, GAP, ICON, SMALL_GAP, TAB_INSET, TARGET, justify_icon, ICONS, PAGE_MAX_WIDTH, MIN_WIDTH, RESET, VECTOR_FIELD, stylesheet
+from .tools import ToolsPage
+from .theme import AXIS_COLORS, COLORS, PAGE_PAD, SCROLLBAR, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, CONTROL, GAP, ICON, SMALL_GAP, TAB_INSET, TARGET, justify_icon, ICONS, PAGE_MAX_WIDTH, MIN_WIDTH, RESET, VECTOR_FIELD, stylesheet
 from .ladder import ValueLadder
 
 
@@ -43,7 +45,7 @@ class Toolkit(W.QWidget):
         self.section_defaults = {}
         self.card_stacks = []
         self.matrix_callbacks = []
-        self.bevel_node = None
+        self.bevel_nodes = []
         self.live_timer = Q.QTimer(self, singleShot=True, interval=LIVE_DELAY_MS)
         self.live_timer.timeout.connect(self._refresh_size)
         self.destroyed.connect(lambda *_, c=self.matrix_callbacks: release_callbacks(c, {}))
@@ -57,6 +59,8 @@ class Toolkit(W.QWidget):
         self.tabs.addTab(self._arrange(), "Arrange")
         self.tabs.addTab(self._measure(), "Measure")
         self.tabs.addTab(self._bridge(), "Bridge")
+        self.tools = ToolsPage(self.settings, self._run)
+        self.tabs.addTab(self.tools, "Tools")
         self.ladder = ValueLadder(self)
         for kind in (W.QAbstractSpinBox, W.QComboBox):
             for field in self.tabs.findChildren(kind):  # tabs join this widget only later, in the layout
@@ -70,7 +74,18 @@ class Toolkit(W.QWidget):
         self.assets.context_changed.connect(lambda *_: self._sync_fit_unit())
         self.assets.context_changed.connect(self.isolate_sync)
         self.assets.geometry_changed.connect(lambda: self._measuring() and self.live_timer.start())
-        layout.addWidget(self.tabs, 1)
+        body = W.QHBoxLayout()  # docked tool strip (hidden unless Tools > Dock to side) beside the tabs
+        body.setSpacing(0)
+        main = W.QVBoxLayout()  # tabs over the status row; the strip runs the full height beside both
+        main.setSpacing(0)
+        main.addWidget(self.tabs, 1)
+        body.addWidget(self.tools.strip)
+        body.addLayout(main, 1)
+        layout.addLayout(body, 1)
+        fit = lambda *_: self.setMinimumWidth(MIN_WIDTH + (self.tools.strip.width() if self.tools.dock.isChecked() else 0))
+        self.tools.dock.toggled.connect(fit)  # the strip takes its width from the panel, not from the tabs
+        self.tools.size.valueChanged.connect(fit)
+        fit()
         self.status = W.QLineEdit(readOnly=True, placeholderText="No actions yet")
         self.status.setObjectName("hstStatus")
         self.status.setAccessibleName("Last action")
@@ -85,7 +100,7 @@ class Toolkit(W.QWidget):
         status.setSpacing(0)
         status.addWidget(self.status, STATUS_STRETCH)
         status.addWidget(self.context, CONTEXT_STRETCH)
-        layout.addLayout(status)
+        main.addLayout(status)
         self._apply_sections()
         for stack in self.card_stacks:
             stack.align_labels()
@@ -129,6 +144,10 @@ class Toolkit(W.QWidget):
         scroll.setObjectName("hstFormPage")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(W.QFrame.Shape.NoFrame)
+        # Gutter always reserved so cards keep their place across tabs; the handle hides while nothing scrolls.
+        scroll.setVerticalScrollBarPolicy(Q.Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        bar = scroll.verticalScrollBar()
+        bar.rangeChanged.connect(lambda _low, high: bar.setEnabled(high > 0))
         scroll.setWidget(form)
         return scroll, form
 
@@ -139,6 +158,7 @@ class Toolkit(W.QWidget):
         button.setObjectName("hstSection")
         button.setToolButtonStyle(Q.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         button.setAccessibleName(f"{title} section")
+        button.setSizePolicy(W.QSizePolicy.Policy.Expanding, W.QSizePolicy.Policy.Fixed)  # whole header row toggles
         self.sections.append((form.card(button), button))
 
     def _apply_sections(self):
@@ -183,7 +203,7 @@ class Toolkit(W.QWidget):
         rows = []
         for axis in XYZ:
             stored = self.settings.value(f"{setting}{axis}", "Center")
-            row = _Segmented(values, stored, icons=True, skip=skip, tooltip=f"{axis} {{value}}. " + tooltip)
+            row = _Segmented(values, stored, icons=True, skip=skip, tooltip=f"{axis} {{value}}. " + tooltip, axis=axis)
             row.currentTextChanged.connect(lambda value, key=f"{setting}{axis}": self.settings.setValue(key, value))
             rows.append(row)
         container = W.QWidget()
@@ -241,10 +261,10 @@ class Toolkit(W.QWidget):
         if name in DESTRUCTIVE and not self._confirm(
                 name, f"{name} on {len(assets.transforms(paths))} selected transforms?"):
             return "Canceled"
-        angle = self.settings.value("edgeAngle", 60.0, type=float)
+        angle = self.settings.value("edgeAngle", assets.EDGE_ANGLE_DEFAULT, type=float)
         if name == "By Angle":
             angle, accepted = W.QInputDialog.getDouble(self, name, "Angle (degrees)",
-                                                        angle, 0.0, 180.0, 2)
+                                                        angle, *assets.ANGLE_RANGE, 2)
             if not accepted:
                 return "Canceled"
             self.settings.setValue("edgeAngle", angle)
@@ -258,7 +278,7 @@ class Toolkit(W.QWidget):
         dialog.setWindowTitle("Smart Unlock")
         dialog.resize(DOCK_WIDTH, DOCK_HEIGHT)
         layout = W.QVBoxLayout(dialog)
-        tolerance = self._number("normalTolerance", 1.0, 0.0, 180.0, 3)
+        tolerance = self._number("normalTolerance", normals.TOLERANCE_DEFAULT, *assets.ANGLE_RANGE, 3)
         tolerance.setSuffix("°")
         tolerance.setAccessibleName("Normal tolerance")
         analyze = W.QPushButton("Analyze")
@@ -374,8 +394,8 @@ class Toolkit(W.QWidget):
         self.precision.valueChanged.connect(lambda value: self.settings.setValue("precision", value))
         self.precision.setAccessibleName("Digits after decimal")
         self.precision.setToolTip("Round the displayed and copied result. With 2 digits, 6.357 displays as 6.36.")
-        self.measure_result = self._button("–", self._copy_measure_result, tooltip="Click to copy the result.")
-        self.measure_result.setObjectName("hstResult")
+        self.measure_result = _AxisResult("–", lambda: self._run(self._copy_measure_result))
+        self.measure_result.setToolTip("Click to copy the result.")
         self.measure_result.setAccessibleName("Copy measurement result")
         self.measure_result.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Fixed)
         self.measure_result.setEnabled(False)
@@ -448,8 +468,7 @@ class Toolkit(W.QWidget):
         self._section(form, "Measure selection")
         self.size_space = self._combo(SPACES, "sizeSpace")
         self.size_space.setToolTip("World: axis-aligned size in the scene. Local: one mesh along its own axes, with scale.")
-        self.size_result = self._button("–", lambda: self._copy_measure_result(self.size_result))
-        self.size_result.setObjectName("hstResult")
+        self.size_result = _AxisResult("–", lambda: self._run(lambda: self._copy_measure_result(self.size_result)))
         self.size_result.setAccessibleName("Copy live size")
         self.size_result.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Fixed)
         self.size_result.setEnabled(False)
@@ -534,13 +553,13 @@ class Toolkit(W.QWidget):
             self.settings.setValue("bevelWidthCm", geometry.centimeters(self.bevel_width.value()))
             self.settings.setValue("bevelSegments", self.bevel_segments.value())
             self.settings.setValue("bevelDepth", self.bevel_depth.value())
-            node = geometry.bevel_target(self.bevel_node)
-            if node:
-                self._run(lambda: f"Edited {geometry.edit_bevel(node, *self._bevel_values())}. Undo to revert.")
+            nodes = geometry.bevel_target(self.bevel_nodes)
+            if nodes:
+                self._run(lambda: f"Edited {', '.join(geometry.edit_bevel(nodes, *self._bevel_values()))}. Undo to revert.")
 
         def bevel():
-            self.bevel_node = geometry.bevel(*self._bevel_values())
-            return f"Beveled with {self.bevel_node}. Change width, segments or depth to adjust it."
+            self.bevel_nodes = geometry.bevel(*self._bevel_values())
+            return f"Beveled with {', '.join(self.bevel_nodes)}. Change width, segments or depth to adjust it."
 
         profile.currentTextChanged.connect(pick_profile)
         for box in (self.bevel_width, self.bevel_segments, self.bevel_depth):
@@ -552,14 +571,14 @@ class Toolkit(W.QWidget):
         form.addRow("Segments", self.bevel_segments)
         form.addRow("Depth", self.bevel_depth)
 
-        crease_angle = self._number("creaseAngle", 30.0, *geometry.CREASE_ANGLE_RANGE, decimals=0)
+        crease_angle = self._number("creaseAngle", geometry.CREASE_ANGLE_DEFAULT, *geometry.CREASE_ANGLE_RANGE, decimals=0)
         crease_angle.setSuffix("°")
         crease_angle.setToolTip("Edges whose faces meet sharper than this angle get creased.")
         crease_level = self._number("creaseLevel", geometry.CREASE_LEVEL_RANGE[1], *geometry.CREASE_LEVEL_RANGE, decimals=1)
         crease_level.setToolTip("Crease strength: how many subdivision levels the edge stays sharp. 10 is fully sharp.")
         smooth_level = W.QSpinBox(minimum=geometry.SMOOTH_LEVEL_RANGE[0], maximum=geometry.SMOOTH_LEVEL_RANGE[1])
-        smooth_level.setValue(self.settings.value("smoothLevel", 2, type=int))
-        _default(smooth_level, 2)
+        smooth_level.setValue(self.settings.value("smoothLevel", geometry.SMOOTH_LEVEL_DEFAULT, type=int))
+        _default(smooth_level, geometry.SMOOTH_LEVEL_DEFAULT)
         smooth_level.valueChanged.connect(lambda value: self.settings.setValue("smoothLevel", value))
         smooth_level.setToolTip("Subdivision level for preview and Apply.")
         self._section(form, "Subdivision")
@@ -693,14 +712,14 @@ class Toolkit(W.QWidget):
     def _copy_section(self, form):
         """Houdini-style Copy and Transform; edits rebuild the last copies while their sources stay selected."""
         count = W.QSpinBox(minimum=geometry.COPY_COUNT_RANGE[0], maximum=geometry.COPY_COUNT_RANGE[1])
-        count.setValue(self.settings.value("copyCount", 4, type=int))
-        _default(count, 4)
+        count.setValue(self.settings.value("copyCount", geometry.COPY_COUNT_DEFAULT, type=int))
+        _default(count, geometry.COPY_COUNT_DEFAULT)
         count.valueChanged.connect(lambda value: self.settings.setValue("copyCount", value))
-        move = [self._number(f"copyMove{a}", 0.0, -1e6, 1e6, 2) for a in AXES]
-        turn = [self._number(f"copyRotate{a}", 0.0, -360.0, 360.0, 1) for a in AXES]
+        move = [self._number(f"copyMove{a}", 0.0, *geometry.COPY_MOVE_RANGE, 2) for a in AXES]
+        turn = [self._number(f"copyRotate{a}", 0.0, *geometry.COPY_ROTATE_RANGE, 1) for a in AXES]
         for box in turn:
             box.setSuffix("°")
-        scale = self._number("copyScale", 1.0, 0.001, 1000.0, 3)
+        scale = self._number("copyScale", 1.0, *geometry.COPY_SCALE_RANGE, 3)
         pivot = self._segmented(geometry.PIVOT_SOURCES, "copyPivotSource", "Bounds",
                                 "Point the copies scale and rotate around: selection bounds (justified per axis), each object pivot, or the world origin.")
         instance = W.QCheckBox("Instance")
@@ -721,6 +740,8 @@ class Toolkit(W.QWidget):
             box.setToolTip(f"Offset per copy along world {axis.upper()} in scene units.")
         for axis, box in zip(AXES, turn):
             box.setToolTip(f"Rotation per copy around {axis.upper()}; see Accumulate.")
+        for axis, box in zip(AXES * 2, (*move, *turn)):
+            box.setProperty("axis", axis.upper())
         scale.setToolTip("Uniform scale per copy; with Accumulate, 0.9 shrinks each copy further.")
         self.copy_run = None
 
@@ -769,7 +790,7 @@ class Toolkit(W.QWidget):
             return
         blocker = Q.QSignalBlocker(width)
         width.setSuffix(" " + cmds.currentUnit(query=True, linear=True))
-        width.setValue(geometry.scene_units(self.settings.value("bevelWidthCm", 0.1, type=float)))
+        width.setValue(geometry.scene_units(self.settings.value("bevelWidthCm", geometry.BEVEL_WIDTH_DEFAULT_CM, type=float)))
         del blocker
 
     def _check_topology(self):
@@ -990,12 +1011,46 @@ class Toolkit(W.QWidget):
         return self._confirm("Preflight", "\n".join(lines) + "\n\nExport anyway?")
 
 
+class _AxisResult(W.QPushButton):
+    """Click-to-copy result. An "x × y × z" reading shows each value in its axis color; text() stays plain."""
+
+    def __init__(self, text, copy):
+        super().__init__(objectName="hstResult")
+        self.label = W.QLabel(self)
+        self.label.setAttribute(Q.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        box = W.QHBoxLayout(self)
+        box.setContentsMargins(GAP + SMALL_GAP, 0, GAP + SMALL_GAP, 0)  # the QPushButton text inset in theme.py
+        box.addWidget(self.label)
+        self.clicked.connect(copy)
+        self.setText(text)
+
+    def text(self):
+        return self.plain
+
+    def setText(self, text):
+        self.plain = text
+        self.setAccessibleDescription(text)
+        self._render()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == Q.QEvent.Type.EnabledChange:
+            self._render()  # disabled text takes the disabled color, not the axis colors
+
+    def _render(self):
+        parts = self.plain.split(" × ")
+        if len(parts) == 3 and self.isEnabled():
+            self.label.setText(" × ".join(f'<span style="color:{AXIS_COLORS[a]}">{html.escape(v)}</span>' for a, v in zip(XYZ, parts)))
+        else:
+            self.label.setText(html.escape(self.plain))
+
+
 class _Segmented(W.QFrame):
     """Segmented pill with the QComboBox text API (currentText, setCurrentText, currentTextChanged).
     icons: glyph-only options (value in the tooltip); skip: value reported when a click clears the selection."""
     currentTextChanged = Q.Signal(str)
 
-    def __init__(self, values, current, *, icons=False, skip=None, tooltip=""):
+    def __init__(self, values, current, *, icons=False, skip=None, tooltip="", axis=None):
         super().__init__(objectName="hstSegment")
         self.skip = skip
         inset = SMALL_GAP // 2 if icons else TAB_INSET
@@ -1006,6 +1061,7 @@ class _Segmented(W.QFrame):
         for value in values:
             button = W.QPushButton("" if icons else value, checkable=True)
             button.setProperty("value", value)
+            button.setProperty("axis", axis or (value if value in XYZ else None))  # axis-colored thumb
             button.setCursor(Q.Qt.CursorShape.PointingHandCursor)
             button.setMinimumWidth(TARGET if icons else 0)
             if icons:
@@ -1101,7 +1157,8 @@ class _Cards(W.QWidget):
         super().__init__()
         self.setAttribute(Q.Qt.WidgetAttribute.WA_StyledBackground)
         self.row = W.QHBoxLayout(self)
-        self.row.setContentsMargins(GAP, GAP, GAP, GAP)
+        # Equal visible side gaps: the right one includes the always-reserved scroll bar gutter.
+        self.row.setContentsMargins(PAGE_PAD, PAGE_PAD, PAGE_PAD - SCROLLBAR, PAGE_PAD)
         self.row.setSpacing(GAP)
         self.frames = []
         self.columns = []
