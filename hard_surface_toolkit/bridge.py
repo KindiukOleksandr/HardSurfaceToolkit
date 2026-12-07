@@ -1,4 +1,5 @@
 """ZBrush exchange: versioned manual packages and live GoZ round trips."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -389,6 +390,23 @@ def _ngons(shape):
     return sum(1 for c in _mesh_fn(shape).getVertices()[0] if c > 4)
 
 
+@contextmanager
+def _progress(total, title):
+    """Maya's main progress bar and wait cursor around a GoZ batch; yields step(status). No UI in batch mode.
+    A single plug-in call (gozMaya -i of a heavy mesh) cannot report inside itself: the bar moves per stage."""
+    if cmds.about(batch=True):
+        yield lambda status: None
+        return
+    bar = mel.eval("$hstTemp = $gMainProgressBar")
+    cmds.progressBar(bar, edit=True, beginProgress=True, isInterruptable=False, status=title, maxValue=max(total, 1))
+    cmds.waitCursor(state=True)
+    try:
+        yield lambda status: cmds.progressBar(bar, edit=True, step=1, status=status)
+    finally:
+        cmds.waitCursor(state=False)
+        cmds.progressBar(bar, edit=True, endProgress=True)
+
+
 def _goz_launch(project, names, launch, ngons=0):
     objects = [str(project / n).replace("\\", "/") for n in names]
     (GOZ_ROOT / "GoZBrush" / "GoZ_ObjectList.txt").write_text("\n".join(objects) + "\n", encoding="utf-8")
@@ -456,14 +474,16 @@ def goz_send(paths, launch=True, merge=False, triangulate=False):
     selection = cmds.ls(selection=True, long=True) or []
     taken, entries, known, ngons = set(), {}, _goz_map(project), 0
     try:
-        for shape in shapes:
-            if not cmds.referenceQuery(shape, isNodeReferenced=True) and not _get(shape, ID_ATTR):
-                _set(shape, ID_ATTR, uuid.uuid4().hex)
-            name = _goz_name(shape, taken)
-            asset_id = _get(shape, ID_ATTR)
-            ngons += _goz_export(shape, name, project, fresh=not asset_id or known.get(name, {}).get("id") != asset_id,
-                        merge=merge, triangulate=triangulate)
-            entries[name] = _goz_entry("mesh", shape, project / (name + ".GoZ"))
+        with _progress(len(shapes), "GoZ: sending") as step:
+            for index, shape in enumerate(shapes, 1):
+                if not cmds.referenceQuery(shape, isNodeReferenced=True) and not _get(shape, ID_ATTR):
+                    _set(shape, ID_ATTR, uuid.uuid4().hex)
+                name = _goz_name(shape, taken)
+                step(f"GoZ: sending {name} ({index}/{len(shapes)})")
+                asset_id = _get(shape, ID_ATTR)
+                ngons += _goz_export(shape, name, project, fresh=not asset_id or known.get(name, {}).get("id") != asset_id,
+                                     merge=merge, triangulate=triangulate)
+                entries[name] = _goz_entry("mesh", shape, project / (name + ".GoZ"))
     finally:
         cmds.select(selection, replace=True) if selection else cmds.select(clear=True)
     _goz_map(project, entries)
@@ -484,10 +504,12 @@ def goz_send_piece(launch=True, merge=False, triangulate=False):
     selection = cmds.ls(selection=True, long=True) or []
     taken, entries, ngons = set(), {}, 0
     try:
-        for shape, indices in by_shape.items():
-            name = _goz_name(shape, taken) + PIECE_SUFFIX
-            ngons += _goz_export(shape, name, project, indices, merge=merge, triangulate=triangulate)
-            entries[name] = _goz_entry("piece", shape, project / (name + ".GoZ"))
+        with _progress(len(by_shape), "GoZ: sending") as step:
+            for index, (shape, indices) in enumerate(by_shape.items(), 1):
+                name = _goz_name(shape, taken) + PIECE_SUFFIX
+                step(f"GoZ: sending {name} ({index}/{len(by_shape)})")
+                ngons += _goz_export(shape, name, project, indices, merge=merge, triangulate=triangulate)
+                entries[name] = _goz_entry("piece", shape, project / (name + ".GoZ"))
     finally:
         cmds.select(selection, replace=True)
     _goz_map(project, entries)
@@ -532,6 +554,19 @@ def _topology(shape):
     return list(counts), list(connects)
 
 
+def _same_topology(source, shape):
+    """True when shape keeps every vertex and every edge of source, so only positions change. Identical face
+    lists settle it in a fraction of a second; the edge-set walk (1M faces: 3.4 s) runs only when they differ,
+    as after GoZ split n-gons."""
+    source_fn, shape_fn = _mesh_fn(source), _mesh_fn(shape)
+    if source_fn.numVertices != shape_fn.numVertices:
+        return False
+    (counts, connects), (other_counts, other_connects) = source_fn.getVertices(), shape_fn.getVertices()
+    if len(counts) == len(other_counts) and list(counts) == list(other_counts) and list(connects) == list(other_connects):
+        return True
+    return _edges(source) <= _edges(shape)
+
+
 def _edges(shape):
     fn = _mesh_fn(shape)
     return {frozenset(fn.getEdgeVertices(i)) for i in range(fn.numEdges)}
@@ -542,8 +577,7 @@ def _goz_replace(source, copy):
     Same vertices and every source edge kept: only positions change, so n-gons (GoZ splits them),
     hard edges, UVs and per-face materials survive."""
     shape = cmds.listRelatives(copy, shapes=True, fullPath=True, noIntermediate=True)[0]
-    if (cmds.polyEvaluate(shape, vertex=True) == cmds.polyEvaluate(source, vertex=True)
-            and _edges(source) <= _edges(shape)):
+    if _same_topology(source, shape):
         cmds.polyTransfer(source, alternateObject=copy, vertices=True, uvSets=False, vertexColor=False)
         cmds.delete(source, constructionHistory=True)
         cmds.delete(copy)
@@ -572,29 +606,32 @@ def goz_receive():
         raise ValueError("ZBrush has not returned any mesh. Press GoZ in ZBrush first")
     imported = []
     try:
-        for path in objects:
-            entry = known.get(path.name, {})
-            source = _goz_source(entry)
-            engine = ((cmds.listConnections(source, type="shadingEngine") if source else None) or ["initialShadingGroup"])[0]
-            in_place = entry.get("kind") == "mesh" and source
-            parent = cmds.listRelatives(source, parent=True, fullPath=True)[0] if in_place else None
-            imported.append((path, entry, source if in_place else "", _quiet(lambda: _goz_import(path, parent, engine))))
-        results = []
-        cmds.undoInfo(openChunk=True, chunkName="HST GoZ Receive")
-        try:
-            for path, entry, source, uid in imported:
-                original = cmds.ls(uid, long=True)[0]
-                copy = original.rsplit("|", 1)[0] + "|" + cmds.duplicate(original)[0]
-                if source:
-                    results.append("{} {}".format(_goz_replace(source, copy), source.rsplit("|", 1)[-1]))
-                else:
-                    base = path.name[len(GOZ_PREFIX):] if path.name.startswith(GOZ_PREFIX) else path.name
-                    copy = cmds.rename(copy, base)
-                    if entry.get("id"):
-                        _set(cmds.listRelatives(copy, shapes=True, fullPath=True)[0], ID_ATTR, entry["id"])
-                    results.append("new " + copy)
-        finally:
-            cmds.undoInfo(closeChunk=True)
+        with _progress(2 * len(objects), "GoZ: receiving") as step:
+            for index, path in enumerate(objects, 1):
+                step(f"GoZ: importing {path.name} ({index}/{len(objects)})")
+                entry = known.get(path.name, {})
+                source = _goz_source(entry)
+                engine = ((cmds.listConnections(source, type="shadingEngine") if source else None) or ["initialShadingGroup"])[0]
+                in_place = entry.get("kind") == "mesh" and source
+                parent = cmds.listRelatives(source, parent=True, fullPath=True)[0] if in_place else None
+                imported.append((path, entry, source if in_place else "", _quiet(lambda: _goz_import(path, parent, engine))))
+            results = []
+            cmds.undoInfo(openChunk=True, chunkName="HST GoZ Receive")
+            try:
+                for index, (path, entry, source, uid) in enumerate(imported, 1):
+                    step(f"GoZ: applying {path.name} ({index}/{len(imported)})")
+                    original = cmds.ls(uid, long=True)[0]
+                    copy = original.rsplit("|", 1)[0] + "|" + cmds.duplicate(original)[0]
+                    if source:
+                        results.append("{} {}".format(_goz_replace(source, copy), source.rsplit("|", 1)[-1]))
+                    else:
+                        base = path.name[len(GOZ_PREFIX):] if path.name.startswith(GOZ_PREFIX) else path.name
+                        copy = cmds.rename(copy, base)
+                        if entry.get("id"):
+                            _set(cmds.listRelatives(copy, shapes=True, fullPath=True)[0], ID_ATTR, entry["id"])
+                        results.append("new " + copy)
+            finally:
+                cmds.undoInfo(closeChunk=True)
     finally:
         _quiet(lambda: [cmds.delete(n) for n in (cmds.ls(i[3], long=True) for i in imported) if n])
     listing.write_text("", encoding="utf-8")
