@@ -172,10 +172,11 @@ def run_goz():
             ztn.write_text(own); (root / "Project" / "hst_Body.ztl").write_text("old")
             bridge.goz_send([shape], launch=False)
             assert ztn.read_text() == own, "same asset must keep its ZBrush tool"
-            ztn.write_text((root / "Project" / "hst_Gun").as_posix())  # ZBrush: came back from a subtool of Gun
+            parent = (root / "Project" / "hst_Gun").as_posix()  # ZBrush: came back from a subtool of the Gun tool
+            ztn.write_text(parent)
             bridge.goz_send([shape], launch=False)
-            assert ztn.read_bytes() == b"" and not (root / "Project" / "hst_Body.ztl").exists(), "foreign tool reused"
-            ztn.write_text(own); (root / "Project" / "hst_Body.ztl").write_text("old")
+            assert ztn.read_text() == parent, "a known mesh must keep ZBrush's tool link (reset = duplicate subtool)"
+            ztn.write_text(own)
             bridge._goz_map(root / "Project", {"hst_Body": {"kind": "mesh", "source": "", "id": "other"}})
             bridge.goz_send([shape], launch=False)
             assert ztn.read_bytes() == b"" and not (root / "Project" / "hst_Body.ztl").exists(), "stale tool reused"

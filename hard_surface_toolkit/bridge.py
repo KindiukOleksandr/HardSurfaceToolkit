@@ -419,15 +419,6 @@ def _goz_launch(project, names, launch, ngons=0):
     return "Sent to ZBrush: " + ", ".join(names) + note
 
 
-def _own_tool(project, name):
-    """False when ZBrush pointed this mesh's .ztn at another tool: after a mesh came back from a subtool inside
-    another tool, ZBrush writes that tool's path there, and reusing it loads a stale copy of the whole tool
-    (all its subtools) as a new tool on the next send."""
-    ztn = project / (name + ".ztn")
-    target = ztn.read_text(encoding="utf-8", errors="ignore").strip() if ztn.is_file() else ""
-    return not target or Path(target).name.casefold() == name.casefold()
-
-
 def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, triangulate=False):
     """Export a world-space snapshot; the source mesh, its history and transform stay untouched.
     Returns the n-gon count GoZ splits on the way to ZBrush."""
@@ -449,9 +440,10 @@ def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, trian
         cmds.select(snapshot, replace=True)
         (project / (name + ".GoZ")).unlink(missing_ok=True)
         mel.eval('gozMaya -o "{}"'.format(str(project / name).replace("\\", "/")))
-        # An empty .ztn makes ZBrush create a new tool (a subtool of the active one with IMPORT_AS_SUBTOOL);
-        # a kept one reloads its .ztl (old subtools), only safe while it names this mesh's own tool.
-        if fresh or not _own_tool(project, name):
+        # Like Maxon's GoZBrushFromMaya.mel: an empty .ztn for a new object (ZBrush adds a subtool); a known object
+        # keeps the .ztn ZBrush wrote, even when it names a parent tool, so ZBrush updates that subtool in place.
+        # Resetting it made ZBrush add a same-named duplicate subtool (2026-12-07).
+        if fresh:
             (project / (name + ".ztl")).unlink(missing_ok=True)
             (project / (name + ".ztn")).write_bytes(b"")
         else:
