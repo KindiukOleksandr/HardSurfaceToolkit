@@ -25,6 +25,11 @@ CREASE_ANGLE_RANGE = (1.0, 179.0)
 CREASE_ANGLE_DEFAULT = 30.0
 _SHARP_EPSILON_RADIANS = 1e-6
 CREASE_LEVEL_RANGE = (0.0, 10.0)  # Maya crease: 10 and above is fully sharp
+# Smart edges: a sharp edge is skipped when it is one segment of a bevel or fillet, i.e. the bend is spread over
+# a narrow face strip instead of sitting on one edge.
+SMART_CORNER_DEGREES = 60.0  # a single bend this sharp or more is always a real corner, never a bevel segment
+SMART_STRIP_RATIO = 0.35     # a face narrower than this x the edge length, measured across the edge, is a strip
+SMART_BEND_DEGREES = 1.0     # another edge of the strip bending at least this much continues the curve
 SMOOTH_LEVEL_RANGE = (1, 4)
 SMOOTH_LEVEL_DEFAULT = 2
 _TRANSFORM_AXES = "xyz"
@@ -552,34 +557,99 @@ def fix_issues(paths, issues):
     return fixed
 
 
-def crease_by_angle(paths, angle=CREASE_ANGLE_DEFAULT, level=CREASE_LEVEL_RANGE[1]):
-    """Crease every edge whose faces meet sharper than angle (degrees); clear creases on the other edges.
-    Works on the selected edges (faces and vertices convert to edges) or the whole selected object.
-    Returns the creased edge count."""
+def _sharp_edges(path, scope, angle, smart):
+    """(sharp, rest) edge indices of one mesh within scope (None: every edge). Sharp: faces meet sharper than
+    angle degrees. Smart also skips bevel and fillet segments: bends under SMART_CORNER_DEGREES next to a narrow
+    face (SMART_STRIP_RATIO) whose other edges keep bending (SMART_BEND_DEGREES), as on chamfers, rounded
+    corners and cylinder sides."""
+    dag = _dag(path)
+    mesh = om.MFnMesh(dag)
+    normals = [mesh.getPolygonNormal(face, om.MSpace.kWorld) for face in range(mesh.numPolygons)]
+    bends, lengths, faces_of = {}, {}, {}
+    edges = om.MItMeshEdge(dag)
+    while not edges.isDone():
+        faces = edges.getConnectedFaces()
+        index = edges.index()
+        if len(faces) == 2:
+            bends[index] = normals[faces[0]].angle(normals[faces[1]])
+            lengths[index], faces_of[index] = edges.length(om.MSpace.kWorld), faces
+        edges.next()
+    strips = {}
+    if smart:
+        polygons = om.MItMeshPolygon(dag)
+        while not polygons.isDone():
+            strips[polygons.index()] = (polygons.getArea(om.MSpace.kWorld), polygons.polygonVertexCount(),
+                                        list(polygons.getEdges()))
+            polygons.next()
+    limit, corner, bend = math.radians(angle) + _SHARP_EPSILON_RADIANS, math.radians(SMART_CORNER_DEGREES), math.radians(SMART_BEND_DEGREES)
+
+    def segment(index):
+        """Bevel or fillet segment: the curve continues across a narrow neighbour face."""
+        if bends[index] >= corner or not lengths[index]:
+            return False
+        for face in faces_of[index]:
+            area, count, ring = strips[face]
+            width = (2 if count == 3 else 1) * area / lengths[index]  # triangle height, quad width across the edge
+            if width <= SMART_STRIP_RATIO * lengths[index] and any(
+                    other != index and bend <= bends.get(other, 0.0) < corner for other in ring):
+                return True
+        return False
+
+    sharp, rest = [], []
+    for index in (range(mesh.numEdges) if scope is None else scope):
+        hard = index in bends and bends[index] > limit and not (smart and segment(index))
+        (sharp if hard else rest).append(index)
+    return sharp, rest
+
+
+def _classified(paths, action, angle, smart):
     meshes = _mesh_paths(paths)
-    ensure_local(meshes, "Crease")
-    limit = math.radians(angle)
-    sharp = []
-    for path, scope in _scoped(meshes, "e").items():
-        dag = _dag(path)
-        mesh = om.MFnMesh(dag)
-        indices, rest = [], []
-        edges = om.MItMeshEdge(dag)
-        allowed = None if scope is None else set(scope)
-        while not edges.isDone():
-            if allowed is None or edges.index() in allowed:
-                faces = edges.getConnectedFaces()
-                sharp_edge = len(faces) == 2 and mesh.getPolygonNormal(faces[0], om.MSpace.kWorld).angle(
-                    mesh.getPolygonNormal(faces[1], om.MSpace.kWorld)) > limit + _SHARP_EPSILON_RADIANS
-                (indices if sharp_edge else rest).append(edges.index())
-            edges.next()
-        sharp.append((path, indices, rest))
-    with undo("Crease by angle"):
+    ensure_local(meshes, action)
+    return [(path, *_sharp_edges(path, scope, angle, smart)) for path, scope in _scoped(meshes, "e").items()]
+
+
+def crease_by_angle(paths, angle=CREASE_ANGLE_DEFAULT, level=CREASE_LEVEL_RANGE[1], smart=False):
+    """Crease every edge whose faces meet sharper than angle (degrees); clear creases on the other edges.
+    Smart skips bevel and fillet segments (see _sharp_edges). Works on the selected edges (faces and vertices
+    convert to edges) or the whole selected object. Returns the creased edge count."""
+    sharp = _classified(paths, "Crease", angle, smart)
+    with undo("Smart crease" if smart else "Crease by angle"), kept_selection():  # polyCrease selects its edges
         for path, indices, rest in sharp:
             if rest:
                 cmds.polyCrease(_components(path, "e", rest), value=0)
             if indices:
                 cmds.polyCrease(_components(path, "e", indices), value=level)
+    return sum(len(indices) for _, indices, _ in sharp)
+
+
+def uncrease(paths):
+    """Clear creases on the selected edges (faces and vertices convert to edges), or on every edge of a whole
+    selected mesh. Returns how many creased edges were cleared."""
+    meshes = _mesh_paths(paths)
+    ensure_local(meshes, "Uncrease")
+    cleared = []
+    for path, scope in _scoped(meshes, "e").items():
+        ids, values = om.MFnMesh(_dag(path)).getCreaseEdges()
+        allowed = None if scope is None else set(scope)
+        creased = [edge for edge, value in zip(ids, values) if value > 0 and (allowed is None or edge in allowed)]
+        if creased:
+            cleared.append((path, creased))
+    with undo("Uncrease"), kept_selection():
+        for path, creased in cleared:
+            cmds.polyCrease(_components(path, "e", creased), value=0)
+    return sum(len(creased) for _, creased in cleared)
+
+
+def smart_hard_soft(paths, angle):
+    """Harden real hard-surface edges sharper than angle (skipping bevel and fillet segments, see _sharp_edges)
+    and soften the rest, on the selected components or whole selected meshes. Returns the hard edge count."""
+    sharp = _classified(paths, "Smart Hard/Soft", angle, True)
+    with undo("Smart Hard/Soft"), kept_selection():
+        for path, indices, rest in sharp:  # one call per mesh: polySoftEdge refuses several objects
+            if rest:
+                cmds.polySoftEdge(_components(path, "e", rest), angle=180, constructionHistory=False)
+            if indices:
+                cmds.polySoftEdge(_components(path, "e", indices), angle=0, constructionHistory=False)
     return sum(len(indices) for _, indices, _ in sharp)
 
 

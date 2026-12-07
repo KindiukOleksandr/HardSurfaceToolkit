@@ -262,12 +262,14 @@ class Toolkit(W.QWidget):
                 name, f"{name} on {len(assets.transforms(paths))} selected transforms?"):
             return "Canceled"
         angle = self.settings.value("edgeAngle", assets.EDGE_ANGLE_DEFAULT, type=float)
-        if name == "By Angle":
+        if name in ("By Angle", "Smart Hard/Soft"):
             angle, accepted = W.QInputDialog.getDouble(self, name, "Angle (degrees)",
                                                         angle, *assets.ANGLE_RANGE, 2)
             if not accepted:
                 return "Canceled"
             self.settings.setValue("edgeAngle", angle)
+        if name == "Smart Hard/Soft":
+            return f"Hardened {geometry.smart_hard_soft(paths, angle)} edges, softened the rest. Undo to revert."
         if name == "Freeze Transforms":
             return f"Froze {geometry.freeze_transforms(paths)} transforms. Undo to revert."
         return assets.batch(paths, name, angle)
@@ -371,7 +373,7 @@ class Toolkit(W.QWidget):
         menu = W.QMenu(parent)
         quick = (("Smart Unlock", "Frame", "Toggle Isolate"),) if include_quick else ()
         for group in (*quick,
-            ("Harden", "Soften", "By Angle", "Show Hard Edges", "Show All Edges"),
+            ("Harden", "Soften", "By Angle", "Smart Hard/Soft", "Show Hard Edges", "Show All Edges"),
             ("Unlock Normals", "Lock Normals", "Select Locked", "Reverse Normals", "Weighted Normals"),
             ("Delete History", "Freeze Transforms"),
         ):
@@ -582,9 +584,16 @@ class Toolkit(W.QWidget):
         smooth_level.valueChanged.connect(lambda value: self.settings.setValue("smoothLevel", value))
         smooth_level.setToolTip("Subdivision level for preview and Apply.")
         self._section(form, "Subdivision")
-        form.addRow("Crease angle", self._row(crease_angle, self._button(
-            "Crease", lambda: f"Creased {geometry.crease_by_angle(self._paths(), crease_angle.value(), crease_level.value())} edges",
-            tooltip="Crease sharp edges by angle and clear the rest, so Smooth keeps hard-surface shapes.")))
+        crease = lambda smart: (f"Creased {geometry.crease_by_angle(self._paths(), crease_angle.value(), crease_level.value(), smart)} "
+                                "edges. Undo to revert.")
+        form.addRow("Crease angle", crease_angle)
+        form.addRow("Crease", self._row(
+            self._button("Smart", lambda: crease(True), tooltip="Crease hard-surface corners sharper than the angle, skipping "
+                         "bevel and fillet segments; clear the rest. Selected components, or whole selected meshes."),
+            self._button("By Angle", lambda: crease(False), tooltip="Crease every edge sharper than the angle and clear the rest. "
+                         "Selected components, or whole selected meshes."),
+            self._button("Uncrease", lambda: f"Cleared {geometry.uncrease(self._paths())} creased edges. Undo to revert.",
+                         tooltip="Clear creases on the selected components, or on whole selected meshes.")))
         form.addRow("Sharpness", crease_level)
         form.addRow("Smooth level", smooth_level)
         form.addRow("Smooth", self._row(self._button(
@@ -630,6 +639,9 @@ class Toolkit(W.QWidget):
                                          for label, tip in (("Harden", "Make every edge of the selected meshes hard."),
                                                             ("Soften", "Make every edge of the selected meshes soft."),
                                                             ("By Angle", "Harden edges sharper than an angle, soften the rest.")))))
+        form.addRow("Smart edges", self._row(self._button(
+            "Smart Hard/Soft", lambda: self._asset_action("Smart Hard/Soft"),
+            tooltip="Harden hard-surface corners sharper than an angle, skipping bevel and fillet segments; soften the rest.")))
         form.addRow("Faces", self._row(self._button("Reverse", lambda: self._asset_action("Reverse Normals"),
                                                     tooltip="Flip face direction on the selected meshes."),
                                        self._button("Weighted", lambda: self._asset_action("Weighted Normals"),

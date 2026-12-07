@@ -1,5 +1,6 @@
 """Run with Maya 2026 mayapy and the toolkit directory on PYTHONPATH."""
 
+import math
 import unittest
 
 import maya.standalone
@@ -247,6 +248,49 @@ class GeometryTests(unittest.TestCase):
         cmds.undo()
         cmds.select(cylinder + ".f[12]", cube + ".e[0]", replace=True)  # n-gon cap and a zero edge in one Fix
         self.assertEqual(geometry.fix_issues(assets.selection(), geometry.FIXABLE), {"N-gons": 1, "Zero-length edges": 1})
+
+    def test_smart_crease_hard_soft(self):
+        """Smart keeps real corners and skips bevel and fillet segments; Uncrease and both actions honor the scope."""
+        bends = lambda shape: {e: math.degrees(geometry._dag(shape) and om.MFnMesh(geometry._dag(shape)).getPolygonNormal(f[0]).angle(
+            om.MFnMesh(geometry._dag(shape)).getPolygonNormal(f[1])))
+            for e, f in ((i, cmds.polyInfo(f"{shape}.e[{i}]", edgeToFace=True)[0].split(":")[1].split()) for i in
+                         range(cmds.polyEvaluate(shape, edge=True))) if len(f) == 2 for f in [list(map(int, f))]}
+        creased = lambda shape: {e for e, v in zip(*om.MFnMesh(geometry._dag(shape)).getCreaseEdges()) if v > 0}
+        box = cmds.polyCube(width=4, height=4, depth=4)[0]
+        cmds.polyBevel3(f"{box}.e[0:3]", offset=0.4, segments=2, constructionHistory=False)  # front face rim
+        shape = self.mesh(box)
+        corners = {e for e, degrees in bends(shape).items() if degrees > 80}
+        geometry.crease_by_angle([shape], 1, 10, smart=True)
+        self.assertEqual(creased(shape), corners, "smart must crease the 90 degree corners only")
+        self.assertTrue(all(degrees < geometry.SMART_CORNER_DEGREES for e, degrees in bends(shape).items() if e not in corners))
+        plain = geometry.crease_by_angle([shape], 1, 10)
+        self.assertGreater(plain, len(corners), "plain angle creases the bevel segments too")
+        plate = cmds.polyCube(width=10, height=0.2, depth=10)[0]  # thin sides: real corners, not a bevel
+        self.assertEqual(geometry.crease_by_angle([self.mesh(plate)], 30, 10, smart=True), 12)
+        tube = self.mesh(cmds.polyCylinder(subdivisionsAxis=24, height=4)[0])
+        self.assertEqual(geometry.crease_by_angle([tube], 1, 10, smart=True), 48, "cylinder seams are a fillet, rims are corners")
+        self.assertEqual(geometry.crease_by_angle([tube], 1, 10), 72)
+        self.assertEqual(geometry.crease_by_angle(assets.selection(), 1, 10), 72, "polyCrease must not change the selection")
+        cmds.select(f"{tube}.e[0]", replace=True)  # one creased rim edge
+        self.assertEqual(geometry.uncrease(assets.selection()), 1)
+        self.assertEqual(len(creased(tube)), 71)
+        cmds.undo()
+        self.assertEqual(len(creased(tube)), 72)
+        cmds.select(tube, plate, replace=True)
+        self.assertEqual(geometry.uncrease(assets.selection()), 84)
+        self.assertEqual(creased(tube), set())
+        cmds.select(f"{tube}.f[0]", replace=True)  # one side face: its two rim edges, two seams
+        self.assertEqual(geometry.crease_by_angle(assets.selection(), 1, 10, smart=True), 2)
+        self.assertEqual(len(creased(tube)), 2)
+        smooth = lambda shape: {i for i in range(cmds.polyEvaluate(shape, edge=True)) if om.MFnMesh(geometry._dag(shape)).isEdgeSmooth(i)}
+        cmds.select(box, replace=True)
+        self.assertEqual(geometry.smart_hard_soft(assets.selection(), 1), len(corners))
+        self.assertEqual(set(range(cmds.polyEvaluate(shape, edge=True))) - smooth(shape), corners)
+        self.assertEqual(cmds.ls(selection=True), [box], "selection kept")
+        cmds.polySoftEdge(tube, angle=180, constructionHistory=False)
+        cmds.select(f"{tube}.f[0]", replace=True)
+        self.assertEqual(geometry.smart_hard_soft(assets.selection(), 1), 2)
+        self.assertEqual(len(set(range(cmds.polyEvaluate(tube, edge=True))) - smooth(tube)), 2, "only the selected face edges")
 
     def test_fix_crease_smooth(self):
         cylinder = self.mesh(cmds.polyCylinder(subdivisionsAxis=12)[0])
