@@ -4,6 +4,8 @@ from pathlib import Path
 
 ICONS = (Path(__file__).parent / "icons").as_posix()
 ARROW = 12            # combo and spin arrow glyph
+ICON = 16             # icon-only segment glyph
+TARGET = 24           # smallest click target (WCAG 2.5.8)
 
 GAP = 8
 SMALL_GAP = GAP // 2
@@ -63,13 +65,23 @@ COLORS = {
 
 _GLYPHS = {"chevron_down.svg": "M7 10l5 5 5-5", "chevron_up.svg": "M7 14l5-5 5 5",
            "reset.svg": "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5"}
+# Justify glyphs: guide line at the bounds min, center or max with the box against it; *_on for the selected thumb.
+_JUSTIFY = {"Min": "M5 4v16M9 8h10v8H9z", "Center": "M12 4v16M7 8h10v8H7z", "Max": "M19 4v16M5 8h10v8H5z"}
+_GLYPHS.update({f"justify_{name.lower()}.svg": path for name, path in _JUSTIFY.items()})
+_SELECTED_GLYPHS = {f"justify_{name.lower()}_on.svg": path for name, path in _JUSTIFY.items()}
+
+
+def justify_icon(value, on=False):
+    return f"{ICONS}/justify_{value.lower()}{'_on' if on else ''}.svg"
 
 
 def _write_icons():
-    """Glyphs follow the muted token; files are rewritten only when the color changes."""
-    for name, path in _GLYPHS.items():
+    """Glyphs follow the muted token (selected ones the thumb text token); files are rewritten only on a color change."""
+    glyphs = [(name, path, COLORS["muted"]) for name, path in _GLYPHS.items()]
+    glyphs += [(name, path, COLORS["tab_selected_text"]) for name, path in _SELECTED_GLYPHS.items()]
+    for name, path, color in glyphs:
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{}" stroke-width="2.5" '
-               'stroke-linecap="round" stroke-linejoin="round"><path d="{}"/></svg>\n').format(COLORS["muted"], path)
+               'stroke-linecap="round" stroke-linejoin="round"><path d="{}"/></svg>\n').format(color, path)
         target = Path(ICONS) / name
         try:
             if not target.is_file() or target.read_text(encoding="utf-8") != svg:
@@ -121,6 +133,7 @@ def stylesheet():
     QFrame#hstCard QFrame#hstSegment QPushButton:hover:!checked {{ background: {c['hover']}; color: {c['text']}; }}
     QFrame#hstCard QFrame#hstSegment QPushButton:checked {{ background: {c['tab_selected']};
         color: {c['tab_selected_text']}; font-weight: 600; }}
+    QFrame#hstCard QFrame#hstSegment QPushButton[iconOnly="true"] {{ padding: 0; min-height: {TARGET - 2}px; }}
     QFrame#hstCard QFrame#hstSegment QPushButton:focus {{ border-color: {c['accent']}; }}
     QFrame#hstCard QFrame#hstSegment QPushButton:disabled {{ color: {c['disabled']}; }}
     QFrame#hstCard QFrame#hstSegment QPushButton:checked:disabled {{ background: {c['hover']}; color: {c['muted']}; }}

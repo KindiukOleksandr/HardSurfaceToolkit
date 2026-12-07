@@ -277,6 +277,22 @@ def run():
             for segment in segments:
                 for button in segment.findChildren(QtWidgets.QPushButton):
                     assert button.width() >= button.fontMetrics().horizontalAdvance(button.text()), (button.text(), button.width())
+            # Justify: one row of min / center / max glyphs per card; a second click clears an Align axis (Skip).
+            glyphs = [g for g in segments if g.buttons[0].property("iconOnly")]
+            assert len(glyphs) == 6 and all(b.width() >= 24 and b.height() >= 22 for g in glyphs for b in g.buttons)
+            align_x = next(g for g in glyphs if g.skip == "Skip")
+            align_x.setCurrentText("Min")
+            align_x.buttons[0].click()
+            assert align_x.currentText() == "Skip" and not any(b.isChecked() for b in align_x.buttons)
+            copy_x = next(g for g in glyphs if g.skip is None)
+            copy_x.buttons[1].click()
+            copy_x.buttons[1].click()
+            assert copy_x.currentText() == "Center"
+            align_x.setCurrentText("Center")
+            assert all(f.accessibleName() for f in model_page.findChildren(QtWidgets.QAbstractSpinBox))
+            widget.resize(360, 720)
+            app.processEvents()
+            assert model_page.verticalScrollBar().maximum() < 200, model_page.verticalScrollBar().maximum()  # was 324 with per-axis rows
             # Wide docks flow cards into columns that hug their content; narrow docks keep one column.
             assert widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
             for size, columns in ((360, 1), (1000, 2), (1920, 4)):

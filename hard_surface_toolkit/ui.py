@@ -13,7 +13,7 @@ from . import assets, bridge, geometry, normals, units
 from maya.api import OpenMaya as om
 
 from .table import AssetsPage, release_callbacks
-from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, CONTROL, GAP, TAB_INSET, ICONS, PAGE_MAX_WIDTH, MIN_WIDTH, RESET, VECTOR_FIELD, stylesheet
+from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, CONTROL, GAP, ICON, SMALL_GAP, TAB_INSET, TARGET, justify_icon, ICONS, PAGE_MAX_WIDTH, MIN_WIDTH, RESET, VECTOR_FIELD, stylesheet
 from .ladder import ValueLadder
 
 
@@ -172,16 +172,27 @@ class Toolkit(W.QWidget):
     def _segmented(self, values, setting, default=None, tooltip=""):
         """One-click choice for 2 to 4 short options; the stored value is used when still offered."""
         stored = self.settings.value(setting, default or values[0])
-        segmented = _Segmented(values, stored if stored in values else default or values[0])
+        segmented = _Segmented(values, stored if stored in values else default or values[0], tooltip=tooltip)
         segmented.currentTextChanged.connect(lambda value: self.settings.setValue(setting, value))
-        segmented.setToolTip(tooltip)
         return segmented
 
-    def _justify_rows(self, form, setting, values, default, tooltip):
-        """Houdini Match Size style: one segmented justify row per axis; returns the three controls."""
-        rows = [self._segmented(values, f"{setting}{axis.upper()}", default, tooltip.format(axis=axis.upper())) for axis in AXES]
-        for axis, row in zip(AXES, rows):
-            form.addRow(axis.upper(), row)
+    def _justify_row(self, form, setting, tooltip, skip=None):
+        """Houdini Match Size style in one row: min / center / max glyphs for X, Y and Z. With skip, a click on the
+        selected glyph clears it (that axis is left alone). Returns the three controls."""
+        values = ("Min", "Center", "Max")
+        rows = []
+        for axis in XYZ:
+            stored = self.settings.value(f"{setting}{axis}", "Center")
+            row = _Segmented(values, stored, icons=True, skip=skip, tooltip=f"{axis} {{value}}. " + tooltip)
+            row.currentTextChanged.connect(lambda value, key=f"{setting}{axis}": self.settings.setValue(key, value))
+            rows.append(row)
+        container = W.QWidget()
+        box = W.QHBoxLayout(container)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(SMALL_GAP)  # three groups of three 24 px targets fit the 360 px dock
+        for row in rows:
+            box.addWidget(row)
+        form.addRow("Justify", container)
         return rows
 
     def _number(self, setting, default, minimum, maximum, decimals=2):
@@ -610,8 +621,8 @@ class Toolkit(W.QWidget):
         """Everything that moves, copies or resizes whole objects."""
         page, form = self._form()
         self._section(form, "Align and pivot")
-        justify = self._justify_rows(form, "alignJustify", geometry.JUSTIFY, "Center",
-                                     "Bounds point on {axis} that Align matches and Pivot uses; Skip leaves {axis} unchanged.")
+        justify = self._justify_row(form, "alignJustify", "Click the selected one again to leave this axis unchanged.",
+                                    skip="Skip")
         sides = lambda: [row.currentText() for row in justify]
         form.addRow("", self._row(
             self._button("Align", lambda: f"Aligned {geometry.align(self._paths(), sides())} to the last selected",
@@ -633,7 +644,7 @@ class Toolkit(W.QWidget):
         form.addRow("", self._row(self._button(
             "Mirror", lambda: f"Mirrored {geometry.mirror(self._paths(), mirror_axis.currentText(), plane.currentText(), side.currentText())} meshes. Undo to revert.",
             primary=True, tooltip="Cut the mesh at the plane, mirror the kept half and weld the seam."), self._button(
-            "Duplicate", lambda: f"Created {len(geometry.mirror_duplicate(self._paths(), mirror_axis.currentText()))} copies",
+            "Duplicate", lambda: f"Duplicated {len(geometry.mirror_duplicate(self._paths(), mirror_axis.currentText()))} objects as mirrored copies",
             tooltip="Create a mirrored copy across the world axis without welding.")))
 
         self._copy_section(form)
@@ -719,7 +730,7 @@ class Toolkit(W.QWidget):
                                              scale.value(), pivot.currentText(), instance.isChecked(), replace,
                                              accumulate.isChecked(), [row.currentText() for row in justify])
             self.copy_run = (sources, copies)
-            return f"Made {len(copies)} copies. Change the values to adjust them; Undo to revert."
+            return f"Copied into {len(copies)} new objects. Change the values to adjust them; Undo to revert."
 
         def adjust(*_):
             if self.copy_run and assets.selection() == self.copy_run[0]:
@@ -735,8 +746,7 @@ class Toolkit(W.QWidget):
         form.addRow("Rotate", self._row(*turn))
         form.addRow("Scale", self._row(scale, accumulate))
         form.addRow("Pivot", pivot)
-        justify = self._justify_rows(form, "copyJustify", geometry.JUSTIFY[1:], "Center",
-                                     "Bounds point on {axis} the copies turn and scale around.")
+        justify = self._justify_row(form, "copyJustify", "Bounds point the copies turn and scale around.")
 
         def bounds_only(source):
             for row in justify:
@@ -981,30 +991,50 @@ class Toolkit(W.QWidget):
 
 
 class _Segmented(W.QFrame):
-    """Segmented pill: exclusive checkable buttons with the QComboBox text API (currentText, currentTextChanged)."""
+    """Segmented pill with the QComboBox text API (currentText, setCurrentText, currentTextChanged).
+    icons: glyph-only options (value in the tooltip); skip: value reported when a click clears the selection."""
     currentTextChanged = Q.Signal(str)
 
-    def __init__(self, values, current):
+    def __init__(self, values, current, *, icons=False, skip=None, tooltip=""):
         super().__init__(objectName="hstSegment")
+        self.skip = skip
+        inset = SMALL_GAP // 2 if icons else TAB_INSET
         box = W.QHBoxLayout(self)
-        box.setContentsMargins(TAB_INSET, TAB_INSET, TAB_INSET, TAB_INSET)
+        box.setContentsMargins(inset, inset, inset, inset)
         box.setSpacing(0)
-        self.group = W.QButtonGroup(self)
+        self.buttons = []
         for value in values:
-            button = W.QPushButton(value, checkable=True, checked=value == current)
+            button = W.QPushButton("" if icons else value, checkable=True)
+            button.setProperty("value", value)
             button.setCursor(Q.Qt.CursorShape.PointingHandCursor)
-            button.setMinimumWidth(0)
+            button.setMinimumWidth(TARGET if icons else 0)
+            if icons:
+                icon = G.QIcon(justify_icon(value))
+                icon.addFile(justify_icon(value, on=True), state=G.QIcon.State.On)
+                button.setIcon(icon)
+                button.setIconSize(Q.QSize(ICON, ICON))
+                button.setProperty("iconOnly", True)
+                button.setToolTip(tooltip.format(value=value))
+                button.setAccessibleName(tooltip.format(value=value).split(".")[0])
+            button.clicked.connect(lambda *_, b=button: self.setCurrentText(b.property("value") if b.isChecked() else self.skip))
             box.addWidget(button, 1)
-            self.group.addButton(button)
-        self.group.buttonToggled.connect(lambda button, on: on and self.currentTextChanged.emit(button.text()))
+            self.buttons.append(button)
+        self.value = None
+        self.setCurrentText(current if current in values or current == skip else values[len(values) // 2])
+        if not icons:
+            self.setToolTip(tooltip)
 
     def currentText(self):
-        return self.group.checkedButton().text()
+        return self.value
 
     def setCurrentText(self, value):
-        for button in self.group.buttons():
-            if button.text() == value:
-                button.setChecked(True)  # the exclusive group unchecks the rest
+        if value is None:  # a click on the selected option without skip keeps it
+            value = self.value
+        for button in self.buttons:
+            button.setChecked(button.property("value") == value)
+        if value != self.value:
+            self.value = value
+            self.currentTextChanged.emit(value)
 
 
 _SIGNALS = ((W.QComboBox, "currentTextChanged"), (W.QAbstractButton, "toggled"), (W.QAbstractSpinBox, "valueChanged"))
@@ -1110,6 +1140,13 @@ class _Cards(W.QWidget):
         """Rows whose fields have a default get one reset arrow at the end, shown only while a field differs."""
         if len(args) == 2 and isinstance(args[1], W.QWidget):
             tracked = [w for w in (args[1], *args[1].findChildren(W.QWidget)) if w.property("hstDefault") is not None]
+            if isinstance(args[0], str) and args[0]:
+                inputs = [w for w in (args[1], *args[1].findChildren(W.QWidget))
+                          if isinstance(w, (W.QComboBox, W.QAbstractSpinBox, W.QLineEdit)) and not w.accessibleName()
+                          and not isinstance(w.parentWidget(), (W.QAbstractSpinBox, W.QComboBox))]
+                for index, widget in enumerate(inputs):  # screen readers announce the row label with the field
+                    widget.setAccessibleName(args[0] if len(inputs) == 1 else
+                                             f"{args[0]} {XYZ[index] if len(inputs) == 3 else index + 1}")
             if tracked:
                 args = (args[0], _with_reset(args[1], tracked))
         self.form.addRow(*args)
