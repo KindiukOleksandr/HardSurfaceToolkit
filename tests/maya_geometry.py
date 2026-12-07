@@ -287,6 +287,14 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(cmds.ls(selection=True, flatten=True), [f"{fresh}.e[0]", f"{fresh}.e[1]"], "selection kept")
         cmds.select(fresh, replace=True)
         self.assertEqual(geometry.crease_selected(assets.selection(), 10), 12, "whole object: every edge")
+        grid = self.mesh(cmds.polyPlane(subdivisionsX=4, subdivisionsY=4)[0])
+        cmds.select(f"{grid}.f[5:6]", f"{grid}.f[9:10]", replace=True)  # 2x2 patch in the middle
+        self.assertEqual(geometry.crease_selected(assets.selection(), 10), 8, "a face patch creases its outline only")
+        inside = set(assets.indices(cmds.polyListComponentConversion(f"{grid}.f[5:6]", f"{grid}.f[9:10]", toEdge=True, internal=True)))
+        self.assertEqual(len(inside), 4)
+        self.assertFalse(inside & {e for e, v in zip(*om.MFnMesh(geometry._dag(grid)).getCreaseEdges()) if v > 0})
+        cmds.select(f"{grid}.f[0]", f"{grid}.e[39]", replace=True)  # corner face plus one far edge
+        self.assertEqual(geometry.crease_selected(assets.selection(), 10), 5)
         self.assertEqual(creased(tube), set())
         cmds.select(f"{tube}.f[0]", replace=True)  # one side face: its two rim edges, two seams
         self.assertEqual(geometry.crease_by_angle(assets.selection(), 1, 10, smart=True), 2)

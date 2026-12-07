@@ -589,7 +589,7 @@ class Toolkit(W.QWidget):
         form.addRow("Sharpness", crease_level)
         form.addRow("Crease", self._row(
             self._button("Crease", lambda: f"Creased {geometry.crease_selected(self._paths(), crease_level.value())} edges. Undo to revert.",
-                         tooltip="Crease the selected edges at Sharpness, whatever their angle; a whole selected mesh gets every edge."),
+                         tooltip="Crease at Sharpness whatever the angle: the outline of selected faces, selected edges, or every edge of whole selected meshes."),
             self._button("Uncrease", lambda: f"Cleared {geometry.uncrease(self._paths())} creased edges. Undo to revert.",
                          tooltip="Clear creases on the selected components, or on whole selected meshes.")))
         form.addRow("Crease angle", crease_angle)

@@ -6,7 +6,7 @@ import re
 import maya.api.OpenMaya as om
 from maya import cmds
 
-from .assets import components as _components, dag as _dag, ensure_local, kept_selection, scoped as _scoped, shape_paths as _shape_paths, undo
+from .assets import components as _components, indices as _indices, picked_components as _picked, dag as _dag, ensure_local, kept_selection, scoped as _scoped, shape_paths as _shape_paths, undo
 from .units import from_centimeters, parse_length
 
 
@@ -643,13 +643,23 @@ def uncrease(paths):
     return sum(len(creased) for _, creased in cleared)
 
 
+def _crease_targets(path, picked):
+    """Edges Crease acts on: the outline of selected faces (a selected patch creases its rim, not its inside),
+    selected edges as they are, edges of selected vertices; every edge of a whole selected mesh."""
+    if not picked:
+        return list(range(om.MFnMesh(_dag(path)).numEdges))
+    faces = [item for item in picked if ".f[" in item]
+    rest = [item for item in picked if ".f[" not in item]
+    outline = _indices(cmds.polyListComponentConversion(faces, toEdge=True, border=True)) if faces else []
+    return sorted(set(outline) | set(_indices(cmds.polyListComponentConversion(rest, toEdge=True)) if rest else set()))
+
+
 def crease_selected(paths, level=CREASE_LEVEL_RANGE[1]):
-    """Crease the selected edges (faces and vertices convert to edges) at level whatever their angle; a whole
-    selected mesh gets every edge. Returns the creased edge count."""
+    """Crease at level whatever the angle (see _crease_targets for which edges). Returns the creased edge count."""
     meshes = _mesh_paths(paths)
     ensure_local(meshes, "Crease")
-    chosen = [(path, list(range(om.MFnMesh(_dag(path)).numEdges)) if scope is None else scope)
-              for path, scope in _scoped(meshes, "e").items()]
+    picked = _picked()
+    chosen = [(path, _crease_targets(path, picked.get(path))) for path in meshes]
     with undo("Crease"), kept_selection():  # polyCrease selects its edges
         for path, edges in chosen:
             if edges:

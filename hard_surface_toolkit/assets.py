@@ -137,9 +137,8 @@ def locked_vertices(path):
     return {vertex for vertex, normal in zip(verts, ids) if normal in locked}
 
 
-def scoped(paths, kind):
-    """{mesh path: component indices or None}. A mesh with selected components is limited to them, converted to
-    kind ('vtx' vertices, 'e' edges, 'f' faces) like Maya's own tools; None where the whole object is selected."""
+def picked_components():
+    """{mesh shape path: selected component strings} from the active selection, e.g. ['|a|aShape.f[0:3]']."""
     picked = {}
     items = om.MItSelectionList(om.MGlobal.getActiveSelectionList())
     while not items.isDone():
@@ -150,12 +149,22 @@ def scoped(paths, kind):
                     path.extendToShape()
                 picked.setdefault(path.fullPathName(), []).extend(items.getStrings())
         items.next()
+    return picked
+
+
+def indices(converted):
+    return sorted({int(item.rsplit("[", 1)[1][:-1]) for item in cmds.ls(converted or [], flatten=True)})
+
+
+def scoped(paths, kind):
+    """{mesh path: component indices or None}. A mesh with selected components is limited to them, converted to
+    kind ('vtx' vertices, 'e' edges, 'f' faces) like Maya's own tools; None where the whole object is selected."""
+    picked = picked_components()
     flag = {"vtx": "toVertex", "e": "toEdge", "f": "toFace"}[kind]
     result = {}
     for path in paths:
         selected = picked.get(path)
-        converted = cmds.ls(cmds.polyListComponentConversion(selected, **{flag: True}) or [], flatten=True) if selected else None
-        result[path] = None if converted is None else sorted({int(item.rsplit("[", 1)[1][:-1]) for item in converted})
+        result[path] = indices(cmds.polyListComponentConversion(selected, **{flag: True})) if selected else None
     return result
 
 
