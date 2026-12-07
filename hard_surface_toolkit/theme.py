@@ -233,20 +233,20 @@ def stylesheet():
     QDialog QPushButton:default:hover {{ background: {c['primary_hover']}; }}
     QPlainTextEdit, QTextEdit {{ background: {c['surface']}; color: {c['text']}; border: 1px solid transparent;
         border-radius: {FIELD_RADIUS}px; padding: {SMALL_GAP}px {GAP}px; selection-background-color: {c['selected']}; }}
-    QTableView, QListView {{
+    QTableView, QTreeView, QListView {{
         background: {c['surface']}; alternate-background-color: {c['stripe']};
         selection-background-color: {c['selected']}; selection-color: {c['text']};
         border: 1px solid transparent; border-radius: {FIELD_RADIUS}px; outline: 0;
     }}
-    QFrame#hstCard QTableView, QFrame#hstCard QListView {{ background: {c['canvas']}; }}
+    QFrame#hstCard QTableView, QFrame#hstCard QTreeView, QFrame#hstCard QListView {{ background: {c['canvas']}; }}
     /* large blocks (tables, lists, text areas) show no focus outline: the selection marks them (decided 2026-12-07) */
     QWidget#hstToolsPage {{ background: {c['canvas']}; }}
     QListView#hstTools::item, QListView#hstToolStrip::item {{ border-radius: {SMALL_GAP}px; }}
     QListView#hstToolStrip {{ background: {c['canvas']}; border: 0; border-right: 1px solid {c['line']}; border-radius: 0; }}
     QHeaderView::section {{ padding: 0 {GAP}px; }}
-    QTableView::item {{ padding: 0 {GAP - 3}px; background: transparent; }}  /* +3 px Qt text margin = header inset; a background makes Qt apply the padding to every row, not only selected ones */
-    QTableView::item:hover, QListView::item:hover {{ background: {c['hover']}; }}
-    QTableView::item:selected, QListView::item:selected {{ background: {c['selected']}; }}
+    QTableView::item, QTreeView::item {{ padding: 0 {GAP - 3}px; background: transparent; }}  /* +3 px Qt text margin = header inset; a background makes Qt apply the padding to every row, not only selected ones */
+    QTableView::item:hover, QTreeView::item:hover, QListView::item:hover {{ background: {c['hover']}; }}
+    QTableView::item:selected, QTreeView::item:selected, QListView::item:selected {{ background: {c['selected']}; }}
     QHeaderView {{ background: transparent; }}
     QHeaderView::section {{
         background: transparent; color: {c['muted']}; min-height: {ROW_HEIGHT}px;

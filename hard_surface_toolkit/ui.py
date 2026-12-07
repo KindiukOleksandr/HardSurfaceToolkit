@@ -53,7 +53,7 @@ class Toolkit(W.QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.tabs = W.QTabWidget()
-        self.assets = AssetsPage(self.settings, self._asset_menu, self._quick_action)
+        self.assets = AssetsPage(self.settings, self._asset_menu, self._quick_action, self._run)
         self.tabs.addTab(self.assets, "Assets")
         self.tabs.addTab(self._model(), "Model")
         self.tabs.addTab(self._arrange(), "Arrange")

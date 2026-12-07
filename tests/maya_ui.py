@@ -78,35 +78,41 @@ def run():
                 app.processEvents()
                 page._tick()
             assert page.model.rowCount() == 2
-            assert {row.role for row in page.model.rows} == {"LP", "HP"}
+            assert {node.asset.role for node in page.by_shape.values()} == {"LP", "HP"}
             assert page.summary.fieldGrowthPolicy() == QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
             assert all(value.width() > 100 and value.text() for value in page.totals.values()), [(v.width(), v.text()) for v in page.totals.values()]
+            def select_row(row):
+                page.tree.selectionModel().select(page.proxy.index(row, 0), QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect
+                                                  | QtCore.QItemSelectionModel.SelectionFlag.Rows)
             def text_start(row):  # first light (text) pixel of a row: selection must not shift it
-                image, top = page.table.viewport().grab().toImage(), page.table.rowViewportPosition(row)
-                return min(x for x in range(200) for y in range(top + 4, top + page.table.rowHeight(row) - 4)
+                rect = page.tree.visualRect(page.proxy.index(row, 0))
+                image = page.tree.viewport().grab().toImage()
+                return min(x for x in range(200) for y in range(rect.top() + 4, rect.bottom() - 4)
                            if QtGui.QColor(image.pixel(x, y)).lightness() > 180)
             plain_start = text_start(0)
-            page.table.selectRow(0)
+            select_row(0)
             app.processEvents()
-            assert text_start(0) == plain_start and not page.table.horizontalHeader().highlightSections(), (text_start(0), plain_start)
-            page.table.clearSelection()
+            assert text_start(0) == plain_start and not page.tree.header().highlightSections(), (text_start(0), plain_start)
+            page.tree.clearSelection()
             app.processEvents()
-            box, sculpt = [row.path for row in page.model.rows]
-            assert page.model.rows[0].basic == (8, 12, 6, 12)
-            assert page.model.rows[0].detail == (None,) * 4
+            box_node, sculpt_node = page.nodes["|box_LP"], page.nodes["|sculpt_HP"]
+            box, sculpt = box_node.asset.path, sculpt_node.asset.path
+            asset = lambda shape: page.by_shape[shape].asset
+            assert asset(box).basic == (8, 12, 6, 12)
+            assert asset(box).detail == (None,) * 4
             widget.resize(360, 480)
             app.processEvents()
-            assert page.table.horizontalScrollBar().maximum() == 0
+            assert page.tree.horizontalScrollBar().maximum() == 0
             page.detail_check.setChecked(True)
             page._tick()
-            assert page.model.rows[0].detail == (1, 12, 0, 0), page.model.rows[0].detail
-            assert not page.table.isColumnHidden(9)
+            assert asset(box).detail == (1, 12, 0, 0), asset(box).detail
+            assert not page.tree.isColumnHidden(9)
             assert "Locked corners:" in page.totals["Scene"].toolTip()
             cmds.select(cube + ".vtx[0]", replace=True)
             page._tick()
-            assert page.selected() == [box]
+            assert page.selected() == [box_node.path]
             assert ".vtx[" in cmds.ls(selection=True)[0]
-            page.table.selectRow(1)
+            select_row(1)
             assert assets.selection() == [sculpt]
             page.search.setText("box")
             page._tick()
@@ -117,25 +123,25 @@ def run():
             assert page.empty.isVisible() and page.empty.text() == "No matching assets"
             page.search.clear()
             page._tick()
-            assert page.selected() == [sculpt]
+            assert page.selected() == [sculpt_node.path]
             bridge.tag([box], "SRC")
             page._tick()
-            assert page.model.rows[0].role == "SRC"
+            assert asset(box).role == "SRC"
             assets.batch([box], "Lock Normals")
             page._tick()
-            assert page.model.rows[0].detail[3] == 24, page.model.rows[0].detail
+            assert asset(box).detail[3] == 24, asset(box).detail
             cmds.undo()
             page._tick()
-            assert page.model.rows[0].detail[3] == 0
+            assert asset(box).detail[3] == 0
             assets.batch([box], "Soften")
             page._tick()
-            assert page.model.rows[0].detail[1:3] == (0, 12)
+            assert asset(box).detail[1:3] == (0, 12)
             assets.batch([box], "Weighted Normals")
             assert cmds.getAttr(box + ".vertexNormalMethod") == assets.ANGLE_AREA_WEIGHTED
             cmds.undo()
             cmds.rename(sphere, "renamed_HP")
             page._tick()
-            assert page.model.rows[1].name == "renamed_HP"
+            assert "|renamed_HP" in page.nodes
             cmds.polyPlane(name="sheet")
             page._tick()
             assert page.model.rowCount() == 3
@@ -409,7 +415,7 @@ def run():
             strip_right = again.tools.strip.mapTo(again, QtCore.QPoint(again.tools.strip.width(), 0)).x()
             assert again.status.mapTo(again, QtCore.QPoint(0, 0)).x() >= strip_right, "status row under the docked strip"
             again.tools.dock.setChecked(False)
-            assert not again.assets.table.horizontalHeader().highlightSections()  # survives the restored header state
+            assert not again.assets.tree.header().highlightSections()  # survives the restored header state
             assert again.history.count() == 1 and again.history.item(0).data(QtCore.Qt.ItemDataRole.UserRole)
             again.deleteLater()
             settings.sync()
