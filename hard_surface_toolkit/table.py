@@ -91,6 +91,23 @@ class AssetFilter(Q.QSortFilterProxyModel):
                 and self.query in item.path.casefold())
 
 
+class ElidedLabel(W.QLabel):
+    """One-line label that ends with an ellipsis instead of wrapping or clipping; the tooltip carries the rest."""
+
+    def minimumSizeHint(self):
+        return Q.QSize(0, super().minimumSizeHint().height())
+
+    def sizeHint(self):
+        return Q.QSize(0, super().sizeHint().height())
+
+    def paintEvent(self, event):
+        painter = G.QPainter(self)
+        rect = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Q.Qt.TextElideMode.ElideRight, rect.width())
+        self.style().drawItemText(painter, rect, int(self.alignment()), self.palette(), self.isEnabled(), text,
+                                  self.foregroundRole())
+
+
 class AssetsPage(W.QWidget):
     context_changed = Q.Signal(str)
     geometry_changed = Q.Signal()
@@ -199,10 +216,10 @@ class AssetsPage(W.QWidget):
         summary.setVerticalSpacing(SMALL_GAP)
         self.totals = {}
         for label in ("Selection", "Details", "Scene"):
-            value = W.QLabel()
+            value = ElidedLabel()
             value.setObjectName("hstSecondary")
             value.setTextFormat(Q.Qt.TextFormat.PlainText)
-            value.setWordWrap(True)
+            value.setAlignment(Q.Qt.AlignmentFlag.AlignLeft | Q.Qt.AlignmentFlag.AlignVCenter)
             summary.addRow(label, value)
             self.totals[label] = value
         layout = W.QVBoxLayout(self)
@@ -495,7 +512,7 @@ class AssetsPage(W.QWidget):
             for offset, name in enumerate(METRICS[:metrics], 2):
                 numbers = [row.cells[offset] for row in rows]
                 values.append("–" if any(item is None for item in numbers) else f"{sum(numbers):,}")
-            count = f"{len(rows):,} meshes"
+            count = f"{len(rows):,} mesh" + ("" if len(rows) == 1 else "es")
             compact = "  ·  ".join((count, f"{values[0]} verts", f"{values[3]} tris"))
             tooltip = [count, *(f"{name}: {value}" for name, value in zip(METRICS, values))]
             if label == "Scene" and self.pending:

@@ -71,9 +71,9 @@ class GeometryTests(unittest.TestCase):
         cmds.move(0.2, 0.3, 0.1, second)
         cmds.rotate(0, 35, 0, first)
         paths = [self.mesh(first), self.mesh(second)]
-        self.assertEqual(geometry.align(paths, "x", "min"), 1)
+        self.assertEqual(geometry.align(paths, ("Min", "Skip", "Skip")), 1)
         self.assertAlmostEqual(geometry.bounds([paths[0]])["min"][0], 15, places=5)
-        geometry.set_pivot([paths[0]], "min", "y")
+        geometry.set_pivot([paths[0]], ("Center", "Min", "Center"))
         self.check_vector(cmds.xform(first, query=True, worldSpace=True, rotatePivot=True),
                           (sum(geometry.bounds([paths[0]])[edge][0] for edge in ("min", "max")) / 200, 0.7, 0.4))
         before = geometry.bounds([paths[0]])
@@ -152,7 +152,8 @@ class GeometryTests(unittest.TestCase):
         centers = [cmds.objectCenter(copy) for copy in copies]
         for center, expected in zip(centers, ((0, 1, -5), (-5, 1, 0), (0, 1, 5))):
             self.check_vector(center, expected)
-        again = geometry.copy_transform([self.mesh(cube)], 2, (0, 3, 0), (0, 0, 0), 0.5, "Min Y", replace=copies)
+        again = geometry.copy_transform([self.mesh(cube)], 2, (0, 3, 0), (0, 0, 0), 0.5, "Bounds", replace=copies,
+                                       justify=("Center", "Min", "Center"))
         count = lambda: len(cmds.ls(type="mesh", noIntermediate=True))
         self.assertEqual(count(), 1 + 2)  # earlier copies replaced, not stacked
         self.check_vector(cmds.exactWorldBoundingBox(again[0])[1:2], (3,))  # scaled about the bottom, lifted by 3

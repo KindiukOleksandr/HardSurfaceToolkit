@@ -115,6 +115,15 @@ def stylesheet():
     QFrame#hstCard QSpinBox, QFrame#hstCard QDoubleSpinBox {{ background: {c['control']}; }}
     QComboBox, QSpinBox, QDoubleSpinBox {{ padding-right: {GAP * 3}px; }}
     QDoubleSpinBox#hstVector {{ padding: 0 {GAP}px; }}
+    QFrame#hstCard QFrame#hstSegment {{ background: {c['control']}; border-radius: {PILL}px; }}
+    QFrame#hstCard QFrame#hstSegment QPushButton {{ min-height: {CONTROL - 2 * TAB_INSET}px; padding: 0 {GAP}px;
+        background: transparent; color: {c['muted']}; border: 1px solid transparent; border-radius: {PILL - TAB_INSET}px; }}
+    QFrame#hstCard QFrame#hstSegment QPushButton:hover:!checked {{ background: {c['hover']}; color: {c['text']}; }}
+    QFrame#hstCard QFrame#hstSegment QPushButton:checked {{ background: {c['tab_selected']};
+        color: {c['tab_selected_text']}; font-weight: 600; }}
+    QFrame#hstCard QFrame#hstSegment QPushButton:focus {{ border-color: {c['accent']}; }}
+    QFrame#hstCard QFrame#hstSegment QPushButton:disabled {{ color: {c['disabled']}; }}
+    QFrame#hstCard QFrame#hstSegment QPushButton:checked:disabled {{ background: {c['hover']}; color: {c['muted']}; }}
     QToolButton#hstReset {{ border: 0; background: transparent; border-radius: {RESET // 2}px; }}
     QToolButton#hstReset:hover {{ background: {c['hover']}; }}
     QToolButton#hstReset:pressed {{ background: {c['pressed']}; }}
@@ -160,6 +169,14 @@ def stylesheet():
     QCheckBox:disabled {{ color: {c['disabled']}; }}
     QCheckBox::indicator:disabled {{ background: {c['surface']}; border-color: {c['surface']}; }}
     QCheckBox:focus {{ color: {c['accent']}; }}
+    QDialog, QMessageBox, QInputDialog {{ background: {c['canvas']}; }}
+    QMessageBox QLabel {{ color: {c['text']}; }}
+    QDialogButtonBox QPushButton {{ min-width: {CONTROL * 3}px; }}
+    QDialog QPushButton:default {{ background: {c['primary']}; color: {c['primary_text']}; font-weight: 600; }}
+    QDialog QPushButton:default:hover {{ background: {c['primary_hover']}; }}
+    QPlainTextEdit, QTextEdit {{ background: {c['surface']}; color: {c['text']}; border: 1px solid transparent;
+        border-radius: {FIELD_RADIUS}px; padding: {SMALL_GAP}px {GAP}px; selection-background-color: {c['selected']}; }}
+    QPlainTextEdit:focus, QTextEdit:focus {{ border-color: {c['accent']}; }}
     QTableView, QListView {{
         background: {c['surface']}; alternate-background-color: {c['stripe']};
         selection-background-color: {c['selected']}; selection-color: {c['text']};

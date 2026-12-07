@@ -13,12 +13,13 @@ from . import assets, bridge, geometry, normals, units
 from maya.api import OpenMaya as om
 
 from .table import AssetsPage, release_callbacks
-from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, CONTROL, GAP, ICONS, PAGE_MAX_WIDTH, MIN_WIDTH, RESET, VECTOR_FIELD, stylesheet
+from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, CONTROL, GAP, TAB_INSET, ICONS, PAGE_MAX_WIDTH, MIN_WIDTH, RESET, VECTOR_FIELD, stylesheet
 from .ladder import ValueLadder
 
 
 UNITS = ("in", "cm", "mm")
 AXES = ("x", "y", "z")
+XYZ = tuple(axis.upper() for axis in AXES)
 DESTRUCTIVE = {"Delete History", "Freeze Transforms", "Reset Transforms"}
 SPACES = ("World", "Local")
 LIVE_DELAY_MS = 150      # live size recomputes this long after the last edit or drag step
@@ -67,6 +68,7 @@ class Toolkit(W.QWidget):
         self.assets.context_changed.connect(lambda *_: self._live_selection())
         self.assets.context_changed.connect(lambda *_: self._sync_bevel_unit())
         self.assets.context_changed.connect(lambda *_: self._sync_fit_unit())
+        self.assets.context_changed.connect(self.isolate_sync)
         self.assets.geometry_changed.connect(lambda: self._measuring() and self.live_timer.start())
         layout.addWidget(self.tabs, 1)
         self.status = W.QLineEdit(readOnly=True, placeholderText="No actions yet")
@@ -113,6 +115,10 @@ class Toolkit(W.QWidget):
         except Exception as error:
             traceback.print_exc()
             self._say(f"Action failed: {error}", failed=True)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.isolate_sync()  # Isolate may have changed in a viewport menu or by hotkey
 
     def _form(self):
         """Scrollable page of section cards; returns (page widget, card grid). Rows go to the latest card."""
@@ -162,6 +168,21 @@ class Toolkit(W.QWidget):
             _default(combo, default or values[0])
             combo.currentTextChanged.connect(lambda value: self.settings.setValue(setting, value))
         return combo
+
+    def _segmented(self, values, setting, default=None, tooltip=""):
+        """One-click choice for 2 to 4 short options; the stored value is used when still offered."""
+        stored = self.settings.value(setting, default or values[0])
+        segmented = _Segmented(values, stored if stored in values else default or values[0])
+        segmented.currentTextChanged.connect(lambda value: self.settings.setValue(setting, value))
+        segmented.setToolTip(tooltip)
+        return segmented
+
+    def _justify_rows(self, form, setting, values, default, tooltip):
+        """Houdini Match Size style: one segmented justify row per axis; returns the three controls."""
+        rows = [self._segmented(values, f"{setting}{axis.upper()}", default, tooltip.format(axis=axis.upper())) for axis in AXES]
+        for axis, row in zip(AXES, rows):
+            form.addRow(axis.upper(), row)
+        return rows
 
     def _number(self, setting, default, minimum, maximum, decimals=2):
         number = W.QDoubleSpinBox()
@@ -301,10 +322,19 @@ class Toolkit(W.QWidget):
         if name == "Smart Unlock":
             return self._button(name, self._smart, primary=True,
                                 tooltip="Preview how locked normals convert to hard and soft edges.")
-        label = "Isolate" if name == "Toggle Isolate" else name
-        return self._button(label, lambda: self._asset_action(name),
-                            tooltip="Toggle isolate selection in the active viewport." if label == "Isolate"
-                            else "Frame the selected meshes in the active viewport.")
+        if name == "Toggle Isolate":
+            button = self._button("Isolate", lambda: self._asset_action(name),
+                                  tooltip="Show only the selection in the active viewport. Filled while isolated.")
+            button.setCheckable(True)  # filled state mirrors Maya, also after the viewport menu or a hotkey changes it
+
+            def sync(*_):
+                button.setChecked(assets.isolated())
+
+            button.clicked.connect(sync)
+            self.isolate_sync = sync
+            return button
+        return self._button(name, lambda: self._asset_action(name),
+                            tooltip="Frame the selected meshes in the active viewport.")
 
     def _asset_menu(self, parent, include_quick=True):
         menu = W.QMenu(parent)
@@ -579,26 +609,27 @@ class Toolkit(W.QWidget):
     def _arrange(self):
         """Everything that moves, copies or resizes whole objects."""
         page, form = self._form()
-        align_axis = self._combo(AXES, "modelAxis")
-        mode = self._combo(("center", "min", "max"), "alignMode")
-        pivot = self._combo(("center", "min", "max", "origin"), "pivotMode")
         self._section(form, "Align and pivot")
-        form.addRow("Axis", align_axis)
-        form.addRow("Align to last", self._row(mode, self._button(
-            "Align", lambda: f"Aligned {geometry.align(self._paths(), align_axis.currentText(), mode.currentText())}",
-            tooltip="Align to the last selected mesh along the axis.")))
-        form.addRow("Pivot", self._row(pivot, self._button(
-            "Set", lambda: f"Updated {geometry.set_pivot(self._paths(), pivot.currentText(), align_axis.currentText())}",
-            tooltip="Move pivots to the bounds center, min or max along the axis, or the origin.")))
+        justify = self._justify_rows(form, "alignJustify", geometry.JUSTIFY, "Center",
+                                     "Bounds point on {axis} that Align matches and Pivot uses; Skip leaves {axis} unchanged.")
+        sides = lambda: [row.currentText() for row in justify]
+        form.addRow("", self._row(
+            self._button("Align", lambda: f"Aligned {geometry.align(self._paths(), sides())} to the last selected",
+                         primary=True, tooltip="Move the selected objects so their bounds match the last selected one per axis."),
+            self._button("Pivot", lambda: f"Moved {geometry.set_pivot(self._paths(), sides())} pivots",
+                         tooltip="Move each pivot to its own bounds per axis."),
+            self._button("Origin", lambda: f"Moved {geometry.set_pivot(self._paths(), None)} pivots to the origin",
+                         tooltip="Move pivots to the world origin.")))
 
-        mirror_axis = self._combo(AXES, "mirrorAxis")
-        plane = self._combo(tuple(geometry.MIRROR_PLANES), "mirrorPlane")
-        plane.setToolTip("World mirrors across the scene origin; Object across each mesh pivot.")
-        side = self._combo(tuple(geometry.MIRROR_SIDES), "mirrorSide")
-        side.setToolTip("Which half is kept and copied onto the other side along the axis.")
+        mirror_axis = self._segmented(XYZ, "mirrorAxisSeg", "X")
+        plane = self._segmented(tuple(geometry.MIRROR_PLANES), "mirrorPlane",
+                                tooltip="World mirrors across the scene origin; Object across each mesh pivot.")
+        side = self._segmented(tuple(geometry.MIRROR_SIDES), "mirrorSide",
+                               tooltip="Which half is kept and copied onto the other side along the axis.")
         self._section(form, "Mirror")
         form.addRow("Axis", mirror_axis)
-        form.addRow("Plane", self._row(plane, side))
+        form.addRow("Plane", plane)
+        form.addRow("Keep", side)
         form.addRow("", self._row(self._button(
             "Mirror", lambda: f"Mirrored {geometry.mirror(self._paths(), mirror_axis.currentText(), plane.currentText(), side.currentText())} meshes. Undo to revert.",
             primary=True, tooltip="Cut the mesh at the plane, mirror the kept half and weld the seam."), self._button(
@@ -607,7 +638,7 @@ class Toolkit(W.QWidget):
 
         self._copy_section(form)
 
-        fit_axis = self._combo(AXES, "fitAxis")
+        fit_axis = self._segmented(XYZ, "fitAxisSeg", "X", "Axis whose size is matched.")
         target = W.QLineEdit()
         target.setMinimumWidth(0)
         target.setAccessibleName("Target length")
@@ -659,8 +690,8 @@ class Toolkit(W.QWidget):
         for box in turn:
             box.setSuffix("°")
         scale = self._number("copyScale", 1.0, 0.001, 1000.0, 3)
-        pivot = self._combo(geometry.COPY_PIVOTS, "copyPivot")
-        pivot.setToolTip("Point the copies scale and rotate around: selection bounds center or edge, world origin, or each object pivot.")
+        pivot = self._segmented(geometry.PIVOT_SOURCES, "copyPivotSource", "Bounds",
+                                "Point the copies scale and rotate around: selection bounds (justified per axis), each object pivot, or the world origin.")
         instance = W.QCheckBox("Instance")
         instance.setToolTip("Copies share the source mesh: edits to the source show on every copy.")
         instance.setChecked(self.settings.value("copyInstance", False, type=bool))
@@ -686,7 +717,7 @@ class Toolkit(W.QWidget):
             sources = self._paths()
             copies = geometry.copy_transform(sources, count.value(), [b.value() for b in move], [b.value() for b in turn],
                                              scale.value(), pivot.currentText(), instance.isChecked(), replace,
-                                             accumulate.isChecked())
+                                             accumulate.isChecked(), [row.currentText() for row in justify])
             self.copy_run = (sources, copies)
             return f"Made {len(copies)} copies. Change the values to adjust them; Undo to revert."
 
@@ -696,7 +727,6 @@ class Toolkit(W.QWidget):
 
         for box in (count, scale, *move, *turn):
             box.valueChanged.connect(adjust)
-        pivot.currentTextChanged.connect(adjust)
         instance.toggled.connect(adjust)
         accumulate.toggled.connect(adjust)
         self._section(form, "Copy and transform")
@@ -705,6 +735,17 @@ class Toolkit(W.QWidget):
         form.addRow("Rotate", self._row(*turn))
         form.addRow("Scale", self._row(scale, accumulate))
         form.addRow("Pivot", pivot)
+        justify = self._justify_rows(form, "copyJustify", geometry.JUSTIFY[1:], "Center",
+                                     "Bounds point on {axis} the copies turn and scale around.")
+
+        def bounds_only(source):
+            for row in justify:
+                row.setEnabled(source == "Bounds")
+
+        bounds_only(pivot.currentText())
+        pivot.currentTextChanged.connect(bounds_only)
+        for row in (pivot, *justify):
+            row.currentTextChanged.connect(adjust)
         form.addRow("", self._button("Copy", lambda: run(), primary=True,
                                      tooltip="Copy the selected objects; each copy applies the step once more."))
 
@@ -937,6 +978,33 @@ class Toolkit(W.QWidget):
             self._report("Preflight", "Export blocked. Fix these errors and export again.\n\n" + "\n".join(lines))
             return False
         return self._confirm("Preflight", "\n".join(lines) + "\n\nExport anyway?")
+
+
+class _Segmented(W.QFrame):
+    """Segmented pill: exclusive checkable buttons with the QComboBox text API (currentText, currentTextChanged)."""
+    currentTextChanged = Q.Signal(str)
+
+    def __init__(self, values, current):
+        super().__init__(objectName="hstSegment")
+        box = W.QHBoxLayout(self)
+        box.setContentsMargins(TAB_INSET, TAB_INSET, TAB_INSET, TAB_INSET)
+        box.setSpacing(0)
+        self.group = W.QButtonGroup(self)
+        for value in values:
+            button = W.QPushButton(value, checkable=True, checked=value == current)
+            button.setCursor(Q.Qt.CursorShape.PointingHandCursor)
+            button.setMinimumWidth(0)
+            box.addWidget(button, 1)
+            self.group.addButton(button)
+        self.group.buttonToggled.connect(lambda button, on: on and self.currentTextChanged.emit(button.text()))
+
+    def currentText(self):
+        return self.group.checkedButton().text()
+
+    def setCurrentText(self, value):
+        for button in self.group.buttons():
+            if button.text() == value:
+                button.setChecked(True)  # the exclusive group unchecks the rest
 
 
 _SIGNALS = ((W.QComboBox, "currentTextChanged"), (W.QAbstractButton, "toggled"), (W.QAbstractSpinBox, "valueChanged"))

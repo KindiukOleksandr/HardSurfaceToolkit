@@ -177,6 +177,14 @@ def ensure_local(nodes, action):
         raise ValueError(f"{action} cannot edit referenced nodes: {names}{more}. Import the reference first.")
 
 
+def isolated():
+    """Isolate Select state of the viewport the toolkit acts on; False without one."""
+    try:
+        return bool(cmds.isolateSelect(viewport(), query=True, state=True))
+    except RuntimeError:
+        return False
+
+
 def viewport():
     focused = cmds.getPanel(withFocus=True)
     if focused and cmds.getPanel(typeOf=focused) == "modelPanel":
@@ -201,6 +209,7 @@ def batch(paths, action, angle=60.0):
         cmds.isolateSelect(panel, state=not state)
         if not state:
             cmds.isolateSelect(panel, loadSelected=True)
+        return f"Isolate {'off' if state else 'on'} in {panel}"
     elif action == "Select Locked":
         selected = [component for path in paths
                     for component in components(path, "vtx", locked_vertices(path))]

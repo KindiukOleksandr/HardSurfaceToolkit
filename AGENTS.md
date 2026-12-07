@@ -9,6 +9,6 @@ Read `README.md`, `DESIGN.md` for UI changes, and the latest entry in `SESSION_L
 | `hard_surface_toolkit/geometry.py`, `units.py` | Measure and Model operations |
 | `hard_surface_toolkit/bridge.py` | Manual exchange, version manifests, pairing and references |
 | `hard_surface_toolkit/ui.py`, `theme.py`, `dock.py`, installer | UI, design tokens, workspace restore, preferences and Shelf |
-| `README.md` / `DESIGN.md` / `SESSION_LOG.md` | User workflow / UI design / verification and limits |
+| `README.md` / `DESIGN.md` / `SESSION_LOG.md` | User workflow / UI design / verification and limits (older log rows: `docs/archive/`) |
 
 Call Maya APIs on its main thread. Verify related tests with Maya 2026 mayapy and an isolated preference directory. Keep the installation at its fixed path for Maya workspace restore.

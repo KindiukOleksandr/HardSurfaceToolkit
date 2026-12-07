@@ -249,14 +249,34 @@ def run():
             bar = bar.verticalScrollBar()
             bar.setValue(0)
             turn_x.clearFocus()
-            pivot_combo = next(c for c in model_page.findChildren(QtWidgets.QComboBox) if c.currentText() in geometry.COPY_PIVOTS)
-            for field in (turn_x.lineEdit(), pivot_combo):
+            pivot_combo = widget.tabs.widget(1).findChildren(QtWidgets.QComboBox)[0]  # Model: Arrange choices are segmented now
+            for field in (turn_x.lineEdit(),):
                 before = (turn_x.value(), pivot_combo.currentIndex(), bar.value())
                 point = QtCore.QPointF(5, 5)
                 QtWidgets.QApplication.sendEvent(field, QtGui.QWheelEvent(
                     point, point, QtCore.QPoint(), QtCore.QPoint(0, -120), QtCore.Qt.MouseButton.NoButton,
                     QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.ScrollPhase.NoScrollPhase, False))
                 assert (turn_x.value(), pivot_combo.currentIndex()) == before[:2] and bar.value() > before[2], (before, bar.value())
+            widget.tabs.setCurrentIndex(1)
+            app.processEvents()
+            bar = pivot_combo.parentWidget()
+            while not isinstance(bar, QtWidgets.QAbstractScrollArea):
+                bar = bar.parentWidget()
+            bar = bar.verticalScrollBar()
+            bar.setValue(0)
+            before = (pivot_combo.currentIndex(), bar.maximum())
+            point = QtCore.QPointF(5, 5)
+            QtWidgets.QApplication.sendEvent(pivot_combo, QtGui.QWheelEvent(
+                point, point, QtCore.QPoint(), QtCore.QPoint(0, -120), QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.ScrollPhase.NoScrollPhase, False))
+            assert pivot_combo.currentIndex() == before[0] and (bar.value() > 0 or bar.maximum() == 0), (before, bar.value())
+            widget.tabs.setCurrentIndex(2)
+            # Segmented choices: one row per axis, all fit the compact dock.
+            segments = model_page.findChildren(QtWidgets.QFrame, "hstSegment")
+            assert len(segments) >= 9, len(segments)
+            for segment in segments:
+                for button in segment.findChildren(QtWidgets.QPushButton):
+                    assert button.width() >= button.fontMetrics().horizontalAdvance(button.text()), (button.text(), button.width())
             # Wide docks flow cards into columns that hug their content; narrow docks keep one column.
             assert widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
             for size, columns in ((360, 1), (1000, 2), (1920, 4)):

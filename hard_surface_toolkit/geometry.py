@@ -179,12 +179,19 @@ def _center(box, axis):
     return (box["min"][axis] + box["max"][axis]) / 2
 
 
-def _coordinate(box, axis, mode):
-    if mode == "center":
-        return _center(box, axis)
-    if mode in ("min", "max"):
-        return box[mode][axis]
-    raise ValueError("Choose Center, Min, or Max.")
+JUSTIFY = ("Skip", "Min", "Center", "Max")  # per-axis Match Size justify; Skip leaves that axis alone
+PIVOT_SOURCES = ("Bounds", "Object", "Origin")  # Copy and transform pivot: justified bounds, each object pivot, world origin
+
+
+def _justified(box_min, box_max, justify, keep):
+    """Per-axis point: bounds min, center or max; Skip keeps that axis of keep."""
+    point = []
+    for axis, mode in enumerate(justify):
+        if mode not in JUSTIFY:
+            raise ValueError("Choose Skip, Min, Center or Max.")
+        point.append({"Min": box_min[axis], "Max": box_max[axis], "Center": (box_min[axis] + box_max[axis]) / 2,
+                      "Skip": keep[axis]}[mode])
+    return point
 
 
 def scene_units(value_cm):
@@ -254,36 +261,41 @@ def edit_bevel(node, width, segments, depth):
     return node
 
 
-def align(paths, axis, mode="center"):
-    """Align selected transforms to the last transform's chosen world extent."""
-    index = _axis_index(axis)
+def align(paths, justify):
+    """Move selected transforms so their bounds match the last one per axis, like Houdini Match Size:
+    justify is (x, y, z) of JUSTIFY; Skip leaves that axis."""
+    if all(mode == "Skip" for mode in justify):
+        raise ValueError("Choose Min, Center or Max on at least one axis.")
     transforms = _transform_paths(paths)
     if len(transforms) < 2:
         raise ValueError("Select at least two polygon transforms to align.")
     if len(_parentmost(transforms)) != len(transforms):
         raise ValueError("Select transforms that do not contain one another to align.")
-    target = _coordinate(_bounds_cm([transforms[-1]]), index, mode)
+    zero = (0.0, 0.0, 0.0)
+    last = _bounds_cm([transforms[-1]])
+    target = _justified(last["min"], last["max"], justify, zero)
     _ensure_settable(transforms[:-1], "translateX", "translateY", "translateZ")
-    offsets = [(path, target - _coordinate(_bounds_cm([path]), index, mode)) for path in transforms[:-1]]
+    offsets = []
+    for path in transforms[:-1]:
+        box = _bounds_cm([path])
+        offsets.append((path, [b - a for a, b in zip(_justified(box["min"], box["max"], justify, zero), target)]))
     with undo("Align"):
         for path, offset in offsets:
-            if abs(offset) > _DEGENERATE_LENGTH_CM:
-                vector = [0.0, 0.0, 0.0]
-                vector[index] = scene_units(offset)
-                cmds.move(*vector, path, relative=True, worldSpace=True)
+            if max(map(abs, offset)) > _DEGENERATE_LENGTH_CM:
+                cmds.move(*map(scene_units, offset), path, relative=True, worldSpace=True)
     return len(offsets)
 
 
-def set_pivot(paths, mode="center", axis="y"):
-    index = _axis_index(axis)
+def set_pivot(paths, justify=("Center",) * 3):
+    """Move pivots to each object's bounds per axis (JUSTIFY; Skip keeps that axis); None: world origin."""
     transforms = _transform_paths(paths)
     positions = []
     for path in transforms:
-        position = [0.0, 0.0, 0.0]
-        if mode != "origin":
+        position = (0.0, 0.0, 0.0)
+        if justify is not None:
             box = _bounds_cm([path])
-            position = [_center(box, i) for i in range(3)]
-            position[index] = _coordinate(box, index, mode)
+            keep = [centimeters(value) for value in cmds.xform(path, query=True, worldSpace=True, rotatePivot=True)]
+            position = _justified(box["min"], box["max"], justify, keep)
         positions.append((path, tuple(map(scene_units, position))))
     with undo("Set pivot"):
         for path, position in positions:
@@ -575,7 +587,6 @@ def smooth(paths, level=2):
     return len(meshes)
 
 
-COPY_PIVOTS = ("Center", "Min X", "Max X", "Min Y", "Max Y", "Min Z", "Max Z", "Origin", "Object")
 COPY_COUNT_RANGE = (1, 999)
 
 
@@ -586,19 +597,16 @@ def _translation(vector):
     return matrix
 
 
-def _copy_pivot(transforms, pivot):
+def _copy_pivot(transforms, source, justify):
     """World pivot (scene units) shared by all sources; None means each object's own rotate pivot."""
-    if pivot == "Object":
+    if source == "Object":
         return None
-    if pivot == "Origin":
+    if source == "Origin":
         return om.MVector()
+    if source != "Bounds":
+        raise ValueError("Choose Bounds, Object or Origin.")
     box = cmds.exactWorldBoundingBox(*transforms, calculateExactly=True)
-    point = om.MVector([(box[i] + box[i + 3]) / 2 for i in range(3)])
-    if pivot != "Center":
-        side, axis = pivot.split()
-        index = _axis_index(axis)
-        point[index] = box[index] if side == "Min" else box[index + 3]
-    return point
+    return om.MVector(_justified(box[:3], box[3:], justify, [(box[i] + box[i + 3]) / 2 for i in range(3)]))
 
 
 def copy_step(pivot, translate, rotate, scale):
@@ -610,17 +618,18 @@ def copy_step(pivot, translate, rotate, scale):
     return _translation(-pivot) * rotation.asMatrix() * _translation(pivot + om.MVector(translate))
 
 
-def copy_transform(paths, count, translate=(0, 0, 0), rotate=(0, 0, 0), scale=1.0, pivot="Center",
-                   instance=False, replace=(), accumulate=True):
+def copy_transform(paths, count, translate=(0, 0, 0), rotate=(0, 0, 0), scale=1.0, pivot="Bounds",
+                   instance=False, replace=(), accumulate=True, justify=("Center",) * 3):
     """Make count copies of the selected objects, each one step further. replace: copies of an earlier run
-    deleted in the same Undo step (live edit). accumulate=False gives every copy the same rotate and scale
+    deleted in the same Undo step (live edit). pivot: PIVOT_SOURCES; Bounds uses justify per axis (Skip = center).
+    accumulate=False gives every copy the same rotate and scale
     while the offset still steps. Returns the new copy paths."""
     if not COPY_COUNT_RANGE[0] <= count <= COPY_COUNT_RANGE[1]:
         raise ValueError(f"Copies must be {COPY_COUNT_RANGE[0]} to {COPY_COUNT_RANGE[1]}.")
     if abs(scale) < 1e-6:
         raise ValueError("Scale must not be zero.")
     transforms = _parentmost(_transform_paths(paths))
-    shared = _copy_pivot(transforms, pivot)
+    shared = _copy_pivot(transforms, pivot, justify)
     copies = []
     with undo("Copy and transform"):
         stale = [path for path in replace if cmds.objExists(path)]
