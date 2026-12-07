@@ -36,6 +36,8 @@ runpy.run_path(r"F:\Modeling\scripts\HardSurfaceToolkit\InstallHardSurfaceToolki
 
 ### Model
 
+Дії над ребрами й гранями (**Harden / Soften / By Angle**, **Reverse**, **Crease**, **Smooth**, **Quad fill**) працюють лише з виділеними компонентами, якщо вони є (грані й вершини конвертуються в ребра, як у Maya), а з цілим мешем лише тоді, коли виділено об'єкт. Після дії виділення лишається тим самим.
+
 - **Edges → Bevel** робить фаску на виділених ребрах з абсолютною шириною у світових одиницях сцени. **Chamfer / Soft / Round** задають Segments і Depth. Поки меш із цим bevel виділено, зміна Width, Segments чи Depth редагує той самий вузол polyBevel3. Кожна зміна скасовується через Undo.
 - **Subdivision**: **Crease** ставить crease на ребра, де грані сходяться гостріше за **Crease angle**, і знімає його з решти. **Sharpness** задає, скільки рівнів subdivision ребро лишається гострим (10 означає повністю гостре). **Smooth → Preview** вмикає або вимикає smooth preview (як клавіша 3), **Apply** робить OpenSubdiv smooth з урахуванням crease на рівні **Smooth level**.
 - **Topology → Check** показує тип проблеми, severity і кількість: non-manifold ребра та вершини, lamina і zero-area грані (Error), zero-length ребра й n-gons (Warning), відкриті межі (Info). Клік по рядку виділяє ці компоненти. **Fix** ділить n-gons на паралельні смуги квадів (на непарній кількості сторін лишається один трикутник) і зварює zero-length ребра. **Fill Holes** закриває виділені border-ребра (або всі дірки виділених мешів) такими ж смугами. Смуги йдуть поперек короткої сторони. Non-manifold, lamina і zero-area правляться вручну. На меші з 250k граней перевірка триває близько 0.4 с.

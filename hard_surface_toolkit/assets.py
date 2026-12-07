@@ -134,6 +134,34 @@ def locked_vertices(path):
     return {vertex for vertex, normal in zip(verts, ids) if normal in locked}
 
 
+def scoped(paths, kind):
+    """{mesh path: component indices or None}. A mesh with selected components is limited to them, converted to
+    kind ('e' edges, 'f' faces) like Maya's own tools; None where the whole object is selected."""
+    picked = {}
+    items = om.MItSelectionList(om.MGlobal.getActiveSelectionList())
+    while not items.isDone():
+        if items.itemType() == om.MItSelectionList.kDagSelectionItem:
+            path, component = items.getComponent()
+            if not component.isNull():
+                if not path.hasFn(om.MFn.kMesh):
+                    path.extendToShape()
+                picked.setdefault(path.fullPathName(), []).extend(items.getStrings())
+        items.next()
+    flag = {"e": "toEdge", "f": "toFace"}[kind]
+    result = {}
+    for path in paths:
+        selected = picked.get(path)
+        converted = cmds.ls(cmds.polyListComponentConversion(selected, **{flag: True}) or [], flatten=True) if selected else None
+        result[path] = None if converted is None else sorted({int(item.rsplit("[", 1)[1][:-1]) for item in converted})
+    return result
+
+
+def targets(paths, kind):
+    """Per mesh: its selected components as kind, or every component of kind when the whole object is selected."""
+    return [components(path, kind, indices) if indices is not None else [f"{path}.{kind}[*]"]
+            for path, indices in scoped(paths, kind).items()]
+
+
 def components(path, kind, indices):
     """Compress runs into Maya range syntax."""
     result = []
@@ -150,6 +178,18 @@ def components(path, kind, indices):
         result.append(f"{path}.{kind}[{first}:{last}]" if first != last
                       else f"{path}.{kind}[{first}]")
     return result
+
+
+@contextmanager
+def kept_selection():
+    """Restore the selection after Maya component commands (polySoftEdge, polyNormal, polySmooth) add to it,
+    so the next action still sees only what the user picked."""
+    saved = cmds.ls(selection=True, long=True) or []
+    try:
+        yield
+    finally:
+        alive = cmds.ls(saved, long=True) or []
+        cmds.select(alive, replace=True) if alive else cmds.select(clear=True)
 
 
 @contextmanager
@@ -216,16 +256,20 @@ def batch(paths, action, angle=60.0):
         cmds.select(selected, replace=True) if selected else cmds.select(clear=True)
         return f"{len(cmds.ls(selected, flatten=True) or [])} vertices with locked corners"
     else:
-        with undo(action):
+        with undo(action), kept_selection():
             if action in {"Harden", "Soften", "By Angle"}:
                 smoothing = {"Harden": 0.0, "Soften": 180.0, "By Angle": angle}
-                cmds.polySoftEdge(paths, angle=smoothing[action], constructionHistory=False)
+                for edges in targets(paths, "e"):  # one call per mesh: polySoftEdge refuses several objects
+                    if edges:
+                        cmds.polySoftEdge(edges, angle=smoothing[action], constructionHistory=False)
             elif action in {"Unlock Normals", "Lock Normals"}:
                 flag = "unFreezeNormal" if action == "Unlock Normals" else "freezeNormal"
                 for path in paths:
                     cmds.polyNormalPerVertex(path, **{flag: True})
             elif action == "Reverse Normals":
-                cmds.polyNormal(paths, normalMode=0, userNormalMode=True, constructionHistory=False)
+                for faces in targets(paths, "f"):
+                    if faces:
+                        cmds.polyNormal(faces, normalMode=0, userNormalMode=True, constructionHistory=False)
             elif action == "Show Hard Edges":
                 cmds.polyOptions(paths, hardEdge=True)
             elif action == "Show All Edges":

@@ -10,7 +10,7 @@ maya.standalone.initialize(name="python")
 from maya import cmds
 import maya.api.OpenMaya as om
 
-from hard_surface_toolkit import geometry
+from hard_surface_toolkit import assets, geometry
 
 
 class GeometryTests(unittest.TestCase):
@@ -169,6 +169,32 @@ class GeometryTests(unittest.TestCase):
             self.check_vector(cmds.objectCenter(copy), expected)
         with self.assertRaises(ValueError):
             geometry.copy_transform([self.mesh(cube)], 0)
+
+    def test_component_scope(self):
+        """Selected components limit edge and face actions; whole objects stay whole; the selection is kept."""
+        first = cmds.polyCylinder(subdivisionsAxis=8)[0]
+        second = cmds.polyCylinder(subdivisionsAxis=8)[0]
+        for node in (first, second):
+            cmds.polySoftEdge(node, angle=0, constructionHistory=False)
+        shape = self.mesh(first)
+        smooth = lambda: [i for i in range(cmds.polyEvaluate(shape, edge=True)) if om.MFnMesh(geometry._dag(shape)).isEdgeSmooth(i)]
+        cmds.select(first + ".e[0]")
+        picked = cmds.ls(selection=True)
+        assets.batch(assets.selection(), "Soften")
+        self.assertEqual(smooth(), [0])
+        self.assertEqual(cmds.ls(selection=True), picked)
+        cmds.select(first, second)
+        assets.batch(assets.selection(), "Soften")  # several objects in one call used to fail
+        self.assertEqual(len(smooth()), cmds.polyEvaluate(shape, edge=True))
+        self.assertEqual(cmds.ls(selection=True), [first, second])
+        cmds.polyCrease(shape + ".e[16]", value=5)  # cap edge, outside the selection below
+        cmds.select(first + ".e[8]")  # one sharp side-to-cap edge
+        self.assertEqual(geometry.crease_by_angle(assets.selection(), 30), 1)
+        self.assertAlmostEqual(cmds.polyCrease(shape + ".e[16]", query=True, value=True)[0], 5)
+        faces = cmds.polyEvaluate(shape, face=True)
+        cmds.select(first + ".f[8]")  # one 8-sided cap
+        self.assertEqual(geometry.quad_fill(assets.selection()), 1)
+        self.assertEqual(cmds.polyEvaluate(shape, face=True), faces + 2)
 
     def test_fix_crease_smooth(self):
         cylinder = self.mesh(cmds.polyCylinder(subdivisionsAxis=12)[0])

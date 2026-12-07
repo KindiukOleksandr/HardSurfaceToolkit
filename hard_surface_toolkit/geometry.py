@@ -7,7 +7,7 @@ from collections import defaultdict
 import maya.api.OpenMaya as om
 from maya import cmds
 
-from .assets import components as _components, ensure_local, shape_paths as _shape_paths, undo
+from .assets import components as _components, ensure_local, kept_selection, scoped as _scoped, shape_paths as _shape_paths, undo
 from .units import from_centimeters, parse_length
 
 
@@ -337,7 +337,7 @@ def _quad_fill(meshes, faces=None):
         polygons = om.MItMeshPolygon(dag)
         while not polygons.isDone():
             ids = list(polygons.getVertices())
-            if len(ids) > 4 and (faces is None or polygons.index() in faces.get(path, ())):
+            if len(ids) > 4 and (faces is None or faces.get(path) is None or polygons.index() in faces[path]):
                 plans = [_ladder(len(ids), start) for start in range(len(ids))]
                 best = min(plans, key=lambda plan: sum(points[ids[a]].distanceTo(points[ids[b]]) for a, b in plan))
                 chords.append((path, [(ids[a], ids[b]) for a, b in best]))
@@ -350,11 +350,13 @@ def _quad_fill(meshes, faces=None):
 
 
 def quad_fill(paths):
-    """Turn every n-gon on the selected meshes into quad strips in one Undo step; returns the n-gon count."""
+    """Turn n-gons into quad strips in one Undo step: selected faces only, or every n-gon of a selected object.
+    Returns the n-gon count."""
     meshes = _mesh_paths(paths)
     ensure_local(meshes, "Quad fill")
+    faces = {path: None if indices is None else set(indices) for path, indices in _scoped(meshes, "f").items()}
     with undo("Quad fill"):
-        return _quad_fill(meshes)
+        return _quad_fill(meshes, faces)
 
 
 def fill_holes(paths):
@@ -539,30 +541,34 @@ def fix_issues(paths, issues):
 
 
 def crease_by_angle(paths, angle=30.0, level=CREASE_LEVEL_RANGE[1]):
-    """Crease every edge whose faces meet sharper than angle (degrees); clear creases elsewhere.
+    """Crease every edge whose faces meet sharper than angle (degrees); clear creases on the other edges.
+    Works on the selected edges (faces and vertices convert to edges) or the whole selected object.
     Returns the creased edge count."""
     meshes = _mesh_paths(paths)
     ensure_local(meshes, "Crease")
     limit = math.radians(angle)
     sharp = []
-    for path in meshes:
+    for path, scope in _scoped(meshes, "e").items():
         dag = _dag(path)
         mesh = om.MFnMesh(dag)
-        indices = []
+        indices, rest = [], []
         edges = om.MItMeshEdge(dag)
+        allowed = None if scope is None else set(scope)
         while not edges.isDone():
-            faces = edges.getConnectedFaces()
-            if len(faces) == 2 and mesh.getPolygonNormal(faces[0], om.MSpace.kWorld).angle(
-                    mesh.getPolygonNormal(faces[1], om.MSpace.kWorld)) > limit + 1e-6:
-                indices.append(edges.index())
+            if allowed is None or edges.index() in allowed:
+                faces = edges.getConnectedFaces()
+                sharp_edge = len(faces) == 2 and mesh.getPolygonNormal(faces[0], om.MSpace.kWorld).angle(
+                    mesh.getPolygonNormal(faces[1], om.MSpace.kWorld)) > limit + 1e-6
+                (indices if sharp_edge else rest).append(edges.index())
             edges.next()
-        sharp.append((path, indices))
+        sharp.append((path, indices, rest))
     with undo("Crease by angle"):
-        for path, indices in sharp:
-            cmds.polyCrease(path + ".e[*]", value=0)
+        for path, indices, rest in sharp:
+            if rest:
+                cmds.polyCrease(_components(path, "e", rest), value=0)
             if indices:
                 cmds.polyCrease(_components(path, "e", indices), value=level)
-    return sum(len(indices) for _, indices in sharp)
+    return sum(len(indices) for _, indices, _ in sharp)
 
 
 def smooth_preview(paths, level=2):
@@ -577,13 +583,15 @@ def smooth_preview(paths, level=2):
 
 
 def smooth(paths, level=2):
-    """Subdivide with OpenSubdiv Catmull-Clark, keeping creases; turns the preview off. Returns mesh count."""
+    """Subdivide with OpenSubdiv Catmull-Clark, keeping creases; turns the preview off. Selected faces only, or
+    the whole selected object. Returns mesh count."""
     meshes = _mesh_paths(paths)
     ensure_local(meshes, "Smooth")
-    with undo("Smooth"):
-        for path in meshes:
+    with undo("Smooth"), kept_selection():
+        for path, faces in _scoped(meshes, "f").items():
             cmds.setAttr(path + ".displaySmoothMesh", 0)
-            cmds.polySmooth(path, divisions=level, subdivisionType=2, osdCreaseMethod=1)
+            cmds.polySmooth(path if faces is None else _components(path, "f", faces), divisions=level,
+                            subdivisionType=2, osdCreaseMethod=1)
     return len(meshes)
 
 
