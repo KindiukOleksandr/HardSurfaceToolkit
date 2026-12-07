@@ -1,13 +1,15 @@
 # Hard Surface Toolkit UI
 
-Compact Maya utility in a calm dark product style (decided 2026-12-07 from the owner's reference): near-black canvas, rounded section cards, filled pill controls without outlines, a segmented pill tab bar whose selected tab is inverted (light fill, dark text), and a light primary pill. A periwinkle accent marks focus, checked boxes and table selection. No gradients, glow or glass: they cost legibility in a Maya dock. Combo, spin and menu arrows are single-color SVG chevrons in `hard_surface_toolkit/icons`. Tabs follow the work order (decided 2026-12-07): Assets, Model (changes mesh shape: Edges, Subdivision, Topology, Normals), Arrange (moves, copies, resizes whole objects: Align and pivot, Mirror, Copy and transform, Objects), Measure (read-only measuring), Bridge. Every action lives in one place; each card owns its own axis control. The tab bar is one segmented track (surface color, pill ends) with an inverted thumb for the selected tab; five tabs fit at 360 px.
+Compact Maya utility in a calm dark product style (decided 2026-12-07 from the owner's reference): near-black canvas, rounded section cards, filled pill controls without outlines, a segmented pill tab bar whose selected tab is inverted (light fill, dark text), and a light primary pill. A periwinkle accent marks focus, checked boxes and table selection. No gradients, glow or glass: they cost legibility in a Maya dock. Combo, spin and menu arrows are single-color SVG chevrons in `hard_surface_toolkit/icons`. Tabs follow the work order (decided 2026-12-07): Assets, Model (changes mesh shape: Edges, Subdivision, Topology, Normals), Arrange (moves, copies, resizes whole objects: Align and pivot, Mirror, Copy and transform, Objects), Measure (read-only measuring), Bridge. Every action lives in one place; each card owns its own axis control. The tab bar is one segmented track (surface color, pill ends) with an inverted thumb for the selected tab; five tabs fit at 360 px. Palette and density retuned 2026-12-07 for compactness: hover/control contrast 1.30 (was 1.19), pressed 1.70, card labels in the muted color so values and actions lead; tab hover is a pill; chevrons and the reset glyph are generated from the muted token by `theme._write_icons`.
 
 | Token | Value |
 | --- | --- |
 | Gap | 8 px |
 | Body / secondary | 13 / 12 px |
-| Control (pill radius 16) / table row | 32 / 28 px |
-| Card radius / padding | 16 px / 8 px sides, 12 px bottom |
+| Control (pill radius 14) / table row | 28 / 26 px |
+| Card radius / padding | 14 px / 8 px sides and bottom, 4 px top |
+| Card header / reset arrow | 24 / 20 px |
+| Value ladder row / drag per step | 24 / 8 px |
 | Table and list radius | 10 px |
 | Card column min / max / page cap | 400 / 560 / 1600 px |
 | Initial dock | 720 × 520 px |
@@ -22,4 +24,4 @@ Measure shows a live Size row (World/Local + copy button) refreshed 150 ms after
 
 Bridge GoZ Send runs the topology check first (no separate Check button). History starts collapsed. Bridge exchange shows Format with a Triangulate checkbox on one row. Export and bake results go to the status row and a History list (six visible rows, newest first, folder on double-click) instead of a modal report; only blocking preflight errors open a report, and warnings ask once.
 
-Clickable controls (buttons, combos, checkboxes, tabs, section headers) show the hand cursor; text fields keep the I-beam. Every control has hover, pressed or open, keyboard focus (accent outline) and disabled states in `theme.py`. XYZ rows use three spin boxes with a 64 px minimum each (`VECTOR_FIELD`).
+Clickable controls (buttons, combos, checkboxes, tabs, section headers) show the hand cursor; text fields keep the I-beam. Every control has hover, pressed or open, keyboard focus (accent outline) and disabled states in `theme.py`. XYZ rows use three spin boxes with a 64 px minimum each (`VECTOR_FIELD`). A row whose fields have a default ends with a reset arrow (Unreal style), visible only while a field differs; its width stays reserved so the row never jumps. Middle drag on a number field opens the value ladder (steps 100 to the field's last decimal, current step in the selected color with the live value). The wheel changes a number field or list only after a click focuses it; otherwise it scrolls the page.

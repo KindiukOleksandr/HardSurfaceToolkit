@@ -13,7 +13,8 @@ from . import assets, bridge, geometry, normals, units
 from maya.api import OpenMaya as om
 
 from .table import AssetsPage, release_callbacks
-from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, GAP, PAGE_MAX_WIDTH, MIN_WIDTH, VECTOR_FIELD, stylesheet
+from .theme import COLORS, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, CONTROL, GAP, ICONS, PAGE_MAX_WIDTH, MIN_WIDTH, RESET, VECTOR_FIELD, stylesheet
+from .ladder import ValueLadder
 
 
 UNITS = ("in", "cm", "mm")
@@ -55,6 +56,10 @@ class Toolkit(W.QWidget):
         self.tabs.addTab(self._arrange(), "Arrange")
         self.tabs.addTab(self._measure(), "Measure")
         self.tabs.addTab(self._bridge(), "Bridge")
+        self.ladder = ValueLadder(self)
+        for kind in (W.QAbstractSpinBox, W.QComboBox):
+            for field in self.tabs.findChildren(kind):  # tabs join this widget only later, in the layout
+                self.ladder.attach(field)
         index = self.settings.value("tab", 0, type=int)
         self.tabs.setCurrentIndex(max(0, min(index, self.tabs.count() - 1)))
         self.tabs.currentChanged.connect(lambda value: self.settings.setValue("tab", value))
@@ -154,6 +159,7 @@ class Toolkit(W.QWidget):
         combo.addItems(values)
         if setting:
             combo.setCurrentText(self.settings.value(setting, default or values[0]))
+            _default(combo, default or values[0])
             combo.currentTextChanged.connect(lambda value: self.settings.setValue(setting, value))
         return combo
 
@@ -163,7 +169,7 @@ class Toolkit(W.QWidget):
         number.setRange(minimum, maximum)
         number.setValue(self.settings.value(setting, default, type=float))
         number.valueChanged.connect(lambda value: self.settings.setValue(setting, value))
-        return number
+        return _default(number, default)
 
     def _row(self, *widgets):
         container = W.QWidget()
@@ -323,6 +329,7 @@ class Toolkit(W.QWidget):
         self.precision = W.QSpinBox()
         self.precision.setRange(0, 9)
         self.precision.setValue(self.settings.value("precision", 3, type=int))
+        _default(self.precision, 3)
         self.precision.valueChanged.connect(lambda value: self.settings.setValue("precision", value))
         self.precision.setAccessibleName("Digits after decimal")
         self.precision.setToolTip("Round the displayed and copied result. With 2 digits, 6.357 displays as 6.36.")
@@ -472,9 +479,13 @@ class Toolkit(W.QWidget):
         segments, depth = geometry.BEVEL_PROFILES[profile.currentText()]
         self.bevel_segments.setValue(self.settings.value("bevelSegments", segments, type=int))
         self.bevel_depth.setValue(self.settings.value("bevelDepth", depth, type=float))
+        _default(self.bevel_segments, segments)
+        _default(self.bevel_depth, depth)
         self._sync_bevel_unit()
 
         def pick_profile(name):
+            _default(self.bevel_segments, geometry.BEVEL_PROFILES[name][0])  # reset returns to the preset
+            _default(self.bevel_depth, geometry.BEVEL_PROFILES[name][1])
             self.bevel_segments.setValue(geometry.BEVEL_PROFILES[name][0])
             self.bevel_depth.setValue(geometry.BEVEL_PROFILES[name][1])
 
@@ -507,6 +518,7 @@ class Toolkit(W.QWidget):
         crease_level.setToolTip("Crease strength: how many subdivision levels the edge stays sharp. 10 is fully sharp.")
         smooth_level = W.QSpinBox(minimum=geometry.SMOOTH_LEVEL_RANGE[0], maximum=geometry.SMOOTH_LEVEL_RANGE[1])
         smooth_level.setValue(self.settings.value("smoothLevel", 2, type=int))
+        _default(smooth_level, 2)
         smooth_level.valueChanged.connect(lambda value: self.settings.setValue("smoothLevel", value))
         smooth_level.setToolTip("Subdivision level for preview and Apply.")
         self._section(form, "Subdivision")
@@ -640,6 +652,7 @@ class Toolkit(W.QWidget):
         """Houdini-style Copy and Transform; edits rebuild the last copies while their sources stay selected."""
         count = W.QSpinBox(minimum=geometry.COPY_COUNT_RANGE[0], maximum=geometry.COPY_COUNT_RANGE[1])
         count.setValue(self.settings.value("copyCount", 4, type=int))
+        _default(count, 4)
         count.valueChanged.connect(lambda value: self.settings.setValue("copyCount", value))
         move = [self._number(f"copyMove{a}", 0.0, -1e6, 1e6, 2) for a in AXES]
         turn = [self._number(f"copyRotate{a}", 0.0, -360.0, 360.0, 1) for a in AXES]
@@ -652,6 +665,12 @@ class Toolkit(W.QWidget):
         instance.setToolTip("Copies share the source mesh: edits to the source show on every copy.")
         instance.setChecked(self.settings.value("copyInstance", False, type=bool))
         instance.toggled.connect(lambda value: self.settings.setValue("copyInstance", value))
+        _default(instance, False)
+        accumulate = W.QCheckBox("Accumulate")
+        accumulate.setToolTip("On: each copy adds the rotate and scale again, like Houdini. Off: every copy gets the same rotate and scale; Move still spaces them.")
+        accumulate.setChecked(self.settings.value("copyAccumulate", True, type=bool))
+        accumulate.toggled.connect(lambda value: self.settings.setValue("copyAccumulate", value))
+        _default(accumulate, True)
         for box in (*move, *turn):
             box.setMinimumWidth(VECTOR_FIELD)  # range-based size hints would widen the row past a compact dock
             box.setButtonSymbols(W.QAbstractSpinBox.ButtonSymbols.NoButtons)  # wheel, arrow keys and typing still work
@@ -659,14 +678,15 @@ class Toolkit(W.QWidget):
         for axis, box in zip(AXES, move):
             box.setToolTip(f"Offset per copy along world {axis.upper()} in scene units.")
         for axis, box in zip(AXES, turn):
-            box.setToolTip(f"Rotation per copy around {axis.upper()}; accumulates like Houdini.")
-        scale.setToolTip("Uniform scale per copy; accumulates, so 0.9 shrinks each copy further.")
+            box.setToolTip(f"Rotation per copy around {axis.upper()}; see Accumulate.")
+        scale.setToolTip("Uniform scale per copy; with Accumulate, 0.9 shrinks each copy further.")
         self.copy_run = None
 
         def run(replace=()):
             sources = self._paths()
             copies = geometry.copy_transform(sources, count.value(), [b.value() for b in move], [b.value() for b in turn],
-                                             scale.value(), pivot.currentText(), instance.isChecked(), replace)
+                                             scale.value(), pivot.currentText(), instance.isChecked(), replace,
+                                             accumulate.isChecked())
             self.copy_run = (sources, copies)
             return f"Made {len(copies)} copies. Change the values to adjust them; Undo to revert."
 
@@ -678,11 +698,12 @@ class Toolkit(W.QWidget):
             box.valueChanged.connect(adjust)
         pivot.currentTextChanged.connect(adjust)
         instance.toggled.connect(adjust)
+        accumulate.toggled.connect(adjust)
         self._section(form, "Copy and transform")
         form.addRow("Copies", self._row(count, instance))
         form.addRow("Move", self._row(*move))
         form.addRow("Rotate", self._row(*turn))
-        form.addRow("Scale", scale)
+        form.addRow("Scale", self._row(scale, accumulate))
         form.addRow("Pivot", pivot)
         form.addRow("", self._button("Copy", lambda: run(), primary=True,
                                      tooltip="Copy the selected objects; each copy applies the step once more."))
@@ -918,6 +939,61 @@ class Toolkit(W.QWidget):
         return self._confirm("Preflight", "\n".join(lines) + "\n\nExport anyway?")
 
 
+_SIGNALS = ((W.QComboBox, "currentTextChanged"), (W.QAbstractButton, "toggled"), (W.QAbstractSpinBox, "valueChanged"))
+
+
+def _default(widget, value):
+    """Record the value the row reset arrow restores."""
+    widget.setProperty("hstDefault", value)
+    return widget
+
+
+def _changed(widget):
+    default = widget.property("hstDefault")
+    if isinstance(widget, W.QComboBox):
+        return widget.currentText() != default
+    if isinstance(widget, W.QAbstractButton):
+        return widget.isChecked() != default
+    tolerance = 10 ** -widget.decimals() / 2 if isinstance(widget, W.QDoubleSpinBox) else 0
+    return abs(widget.value() - default) > tolerance
+
+
+def _restore(widget):
+    default = widget.property("hstDefault")
+    if isinstance(widget, W.QComboBox):
+        widget.setCurrentText(default)
+    elif isinstance(widget, W.QAbstractButton):
+        widget.setChecked(default)
+    else:
+        widget.setValue(default)
+
+
+def _with_reset(field, tracked):
+    """Unreal-style reset: field plus an arrow that restores every tracked default in it."""
+    container = W.QWidget()
+    box = W.QHBoxLayout(container)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(GAP // 2)
+    box.addWidget(field, 1)
+    button = W.QToolButton(objectName="hstReset", toolTip="Reset to default")
+    button.setIcon(G.QIcon(f"{ICONS}/reset.svg"))
+    button.setFixedSize(RESET, CONTROL)
+    button.setCursor(Q.Qt.CursorShape.PointingHandCursor)
+    policy = button.sizePolicy()
+    policy.setRetainSizeWhenHidden(True)  # the row keeps its width when the arrow hides
+    button.setSizePolicy(policy)
+    box.addWidget(button)
+
+    def refresh(*_):
+        button.setVisible(any(_changed(w) for w in tracked))
+
+    button.clicked.connect(lambda: [_restore(w) for w in tracked])
+    for widget in tracked:
+        getattr(widget, next(name for kind, name in _SIGNALS if isinstance(widget, kind))).connect(refresh)
+    refresh()
+    return container
+
+
 class _Cards(W.QWidget):
     """Section cards in responsive columns: one per CARD_COLUMN_MIN of width, up to CARD_COLUMNS_MAX,
     each at most CARD_MAX_WIDTH, the grid at most PAGE_MAX_WIDTH and centered. Cards keep reading order top to bottom, left to right.
@@ -947,8 +1023,8 @@ class _Cards(W.QWidget):
         frame.setObjectName("hstCard")
         frame.setSizePolicy(W.QSizePolicy.Policy.Preferred, W.QSizePolicy.Policy.Maximum)  # cards hug content; columns end in a stretch
         outer = W.QVBoxLayout(frame)
-        outer.setContentsMargins(GAP, CARD_PAD // 2, GAP, CARD_PAD)
-        outer.setSpacing(GAP // 2)
+        outer.setContentsMargins(CARD_PAD, CARD_PAD // 2, CARD_PAD, CARD_PAD)
+        outer.setSpacing(CARD_PAD // 2)
         outer.addWidget(header)
         body = W.QWidget()
         self.form = W.QFormLayout(body)
@@ -963,6 +1039,11 @@ class _Cards(W.QWidget):
         return body
 
     def addRow(self, *args):
+        """Rows whose fields have a default get one reset arrow at the end, shown only while a field differs."""
+        if len(args) == 2 and isinstance(args[1], W.QWidget):
+            tracked = [w for w in (args[1], *args[1].findChildren(W.QWidget)) if w.property("hstDefault") is not None]
+            if tracked:
+                args = (args[0], _with_reset(args[1], tracked))
         self.form.addRow(*args)
 
     def resizeEvent(self, event):

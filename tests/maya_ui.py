@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 os.environ.setdefault("QT_QPA_FONTDIR", str(Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"))
 
 import maya.standalone
-from PySide6 import QtCore, QtWidgets, QtTest
+from PySide6 import QtCore, QtGui, QtWidgets, QtTest
 
 APP = QtWidgets.QApplication([])
 maya.standalone.initialize(name="python")
@@ -17,7 +17,7 @@ from maya import cmds
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hard_surface_toolkit import assets, bridge, geometry
-from hard_surface_toolkit.theme import BODY_PX, COLORS, SECONDARY_PX
+from hard_surface_toolkit.theme import BODY_PX, COLORS, LADDER_PX, LADDER_ROW, SECONDARY_PX
 from hard_surface_toolkit.ui import Toolkit
 
 
@@ -217,6 +217,46 @@ def run():
             for vector in model_page.findChildren(QtWidgets.QDoubleSpinBox, "hstVector"):
                 text = vector.textFromValue(-360.0 if vector.suffix() else -99.99)  # typical step, full rotation
                 assert vector.lineEdit().width() >= vector.fontMetrics().horizontalAdvance(text), (text, vector.lineEdit().width())
+            # Value ladder: middle drag on a field; up one row picks the next larger step without a jump.
+            turn_x = next(b for b in model_page.findChildren(QtWidgets.QDoubleSpinBox, "hstVector") if b.suffix())
+            turn_x.setValue(0)
+            events, middle, none = QtCore.QEvent.Type, QtCore.Qt.MouseButton.MiddleButton, QtCore.Qt.MouseButton.NoButton
+
+            def mouse(kind, x, y, button=middle):
+                point = QtCore.QPointF(x, y)
+                QtWidgets.QApplication.sendEvent(turn_x.lineEdit(), QtGui.QMouseEvent(
+                    kind, point, point, button, middle, QtCore.Qt.KeyboardModifier.NoModifier))
+
+            mouse(events.MouseButtonPress, 100, 100)
+            assert widget.ladder.popup.isVisible() and [l.text().split()[0] for l in widget.ladder.labels] == ["100", "10", "1", "0.1"]
+            mouse(events.MouseMove, 100 + LADDER_PX * 5, 100, none)
+            assert turn_x.value() == 5, turn_x.value()
+            mouse(events.MouseMove, 100 + LADDER_PX * 5, 100 - LADDER_ROW, none)
+            mouse(events.MouseMove, 100 + LADDER_PX * 7, 100 - LADDER_ROW, none)
+            mouse(events.MouseButtonRelease, 100 + LADDER_PX * 7, 100 - LADDER_ROW)
+            assert turn_x.value() == 25 and not widget.ladder.popup.isVisible(), turn_x.value()
+            # Unreal-style reset arrow: shown only while a field in its row differs from the default.
+            reset = turn_x.parentWidget().parentWidget().findChild(QtWidgets.QToolButton, "hstReset")
+            assert not reset.isHidden()
+            reset.click()
+            assert turn_x.value() == 0 and reset.isHidden()
+            # Wheel guard: the wheel over an unfocused field scrolls the page and leaves the value alone.
+            widget.resize(360, 480)
+            app.processEvents()
+            bar = turn_x.parentWidget()
+            while not isinstance(bar, QtWidgets.QAbstractScrollArea):
+                bar = bar.parentWidget()
+            bar = bar.verticalScrollBar()
+            bar.setValue(0)
+            turn_x.clearFocus()
+            pivot_combo = next(c for c in model_page.findChildren(QtWidgets.QComboBox) if c.currentText() in geometry.COPY_PIVOTS)
+            for field in (turn_x.lineEdit(), pivot_combo):
+                before = (turn_x.value(), pivot_combo.currentIndex(), bar.value())
+                point = QtCore.QPointF(5, 5)
+                QtWidgets.QApplication.sendEvent(field, QtGui.QWheelEvent(
+                    point, point, QtCore.QPoint(), QtCore.QPoint(0, -120), QtCore.Qt.MouseButton.NoButton,
+                    QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.ScrollPhase.NoScrollPhase, False))
+                assert (turn_x.value(), pivot_combo.currentIndex()) == before[:2] and bar.value() > before[2], (before, bar.value())
             # Wide docks flow cards into columns that hug their content; narrow docks keep one column.
             assert widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
             for size, columns in ((360, 1), (1000, 2), (1920, 4)):

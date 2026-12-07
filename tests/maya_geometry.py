@@ -163,6 +163,9 @@ class GeometryTests(unittest.TestCase):
         shared = geometry.copy_transform([self.mesh(cube)], 1, (1, 0, 0), instance=True)
         self.assertEqual(cmds.listRelatives(shared[0], shapes=True, fullPath=True, allParents=False)[0].rsplit("|", 1)[-1],
                          self.mesh(cube).rsplit("|", 1)[-1])
+        same = geometry.copy_transform([self.mesh(cube)], 3, (0, 2, 0), (0, 90, 0), 1.0, "Origin", accumulate=False)
+        for copy, expected in zip(same, ((0, 3, -5), (0, 5, -5), (0, 7, -5))):  # one 90 degree turn each, offset still steps
+            self.check_vector(cmds.objectCenter(copy), expected)
         with self.assertRaises(ValueError):
             geometry.copy_transform([self.mesh(cube)], 0)
 

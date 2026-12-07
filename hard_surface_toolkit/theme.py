@@ -9,15 +9,20 @@ GAP = 8
 SMALL_GAP = GAP // 2
 BODY_PX = 13
 SECONDARY_PX = 12
-CONTROL = 32
+CONTROL = 28
 PILL = CONTROL // 2    # full pill radius for controls and tabs
-CARD_RADIUS = 16
-CARD_PAD = 12
+CARD_RADIUS = 14
+CARD_PAD = 8
+HEADER = 24            # section card title row
 FIELD_RADIUS = 10      # tables and lists
 INDICATOR = 16         # checkbox box
 VECTOR_FIELD = 64      # minimum width of one XYZ spin box
+RESET = 20             # width of the reset-to-default arrow at a row end
+LADDER_ROW = 24        # height of one value ladder step; vertical drag of this much picks the next step
+LADDER_PX = 8          # horizontal drag per ladder step change of the value
+LADDER_STEPS = (100, 10, 1, 0.1, 0.01, 0.001)
 TAB_INSET = 3          # track color ring around the selected tab thumb
-ROW_HEIGHT = 28
+ROW_HEIGHT = 26
 MIN_WIDTH = 360
 DOCK_WIDTH = 720
 DOCK_HEIGHT = 520
@@ -31,31 +36,50 @@ COLUMN_MIN = 48
 ISSUE_ROWS = 7     # topology table fits every issue kind without scrolling
 COLUMN_WIDTHS = (164, 54, 56, 56, 56, 56, 74, 82, 82, 118)
 
+# Cool neutrals tinted toward the reference's blue-violet; one periwinkle accent carries focus, selection and
+# the primary action. Hover and pressed steps are wide enough to read at a glance.
 COLORS = {
-    "canvas": "#131418",
-    "surface": "#1E2025",
-    "stripe": "#24262C",
-    "control": "#2B2E35",
-    "hover": "#363A42",
-    "pressed": "#41454F",
-    "line": "#3A3E47",
-    "text": "#ECEEF2",
-    "muted": "#B6BAC4",
-    "disabled": "#8E939D",
-    "accent": "#AEB6FF",
-    "selected": "#353B68",
-    "primary": "#ECEEF2",
-    "primary_hover": "#FFFFFF",
-    "primary_pressed": "#D4D7DE",
-    "primary_text": "#15161A",
-    "tab_selected": "#ECEEF2",
-    "tab_selected_text": "#15161A",
+    "canvas": "#111216",
+    "surface": "#1B1D24",
+    "stripe": "#21242C",
+    "control": "#272A34",
+    "hover": "#363B52",
+    "pressed": "#444B70",
+    "line": "#363A47",
+    "text": "#EDEFF5",
+    "muted": "#B3B8C7",
+    "disabled": "#8A8FA1",
+    "accent": "#AEB8FF",
+    "selected": "#3B4380",
+    "primary": "#B4BEFF",
+    "primary_hover": "#CAD1FF",
+    "primary_pressed": "#9AA6F5",
+    "primary_text": "#14152A",
+    "tab_selected": "#E4E7FF",
+    "tab_selected_text": "#14152A",
     "error": "#FFB4A9",
     "warning": "#F2D58A",
 }
 
+_GLYPHS = {"chevron_down.svg": "M7 10l5 5 5-5", "chevron_up.svg": "M7 14l5-5 5 5",
+           "reset.svg": "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5"}
+
+
+def _write_icons():
+    """Glyphs follow the muted token; files are rewritten only when the color changes."""
+    for name, path in _GLYPHS.items():
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{}" stroke-width="2.5" '
+               'stroke-linecap="round" stroke-linejoin="round"><path d="{}"/></svg>\n').format(COLORS["muted"], path)
+        target = Path(ICONS) / name
+        try:
+            if not target.is_file() or target.read_text(encoding="utf-8") != svg:
+                target.write_text(svg, encoding="utf-8")
+        except OSError:
+            pass  # read-only install: the shipped glyphs stay
+
 
 def stylesheet():
+    _write_icons()
     c = COLORS
     return f"""
     QWidget {{
@@ -79,7 +103,7 @@ def stylesheet():
     QTabBar::tab:last {{ border-top-right-radius: {PILL}px; border-bottom-right-radius: {PILL}px; }}
     QTabBar::tab:selected {{ background: {c['tab_selected']}; color: {c['tab_selected_text']}; font-weight: 600;
         border-radius: {PILL}px; }}
-    QTabBar::tab:hover:!selected {{ color: {c['text']}; }}
+    QTabBar::tab:hover:!selected {{ color: {c['text']}; background: {c['hover']}; border-radius: {PILL}px; }}
     QTabBar::tab:selected:focus {{ border-color: {c['accent']}; }}
     QTabBar QToolButton {{ background: {c['canvas']}; border: 0; }}
     QPushButton, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
@@ -91,6 +115,12 @@ def stylesheet():
     QFrame#hstCard QSpinBox, QFrame#hstCard QDoubleSpinBox {{ background: {c['control']}; }}
     QComboBox, QSpinBox, QDoubleSpinBox {{ padding-right: {GAP * 3}px; }}
     QDoubleSpinBox#hstVector {{ padding: 0 {GAP}px; }}
+    QToolButton#hstReset {{ border: 0; background: transparent; border-radius: {RESET // 2}px; }}
+    QToolButton#hstReset:hover {{ background: {c['hover']}; }}
+    QToolButton#hstReset:pressed {{ background: {c['pressed']}; }}
+    QFrame#hstLadder {{ background: {c['surface']}; border: 1px solid {c['line']}; border-radius: {GAP}px; }}
+    QLabel#hstLadderStep {{ color: {c['muted']}; padding: 0 {GAP + SMALL_GAP}px; border-radius: {GAP}px; }}
+    QLabel#hstLadderStep[current="true"] {{ color: {c['text']}; background: {c['selected']}; font-weight: 600; }}
     QComboBox::drop-down {{ border: 0; width: {GAP * 3}px; }}
     QComboBox::down-arrow, QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
         image: url({ICONS}/chevron_down.svg); width: {ARROW}px; height: {ARROW}px; }}
@@ -103,7 +133,7 @@ def stylesheet():
     QPushButton::menu-indicator {{ image: url({ICONS}/chevron_down.svg); width: {ARROW}px; height: {ARROW}px;
         subcontrol-origin: padding; subcontrol-position: center right; right: {GAP}px; }}
     QPushButton[menuButton="true"] {{ padding-right: {GAP * 3}px; }}
-    QFrame#hstCard QLabel {{ min-height: {CONTROL}px; }}
+    QFrame#hstCard QLabel {{ min-height: {CONTROL}px; color: {c['muted']}; }}
     QComboBox QAbstractItemView {{ background: {c['surface']}; border: 1px solid {c['line']};
         selection-background-color: {c['selected']}; outline: 0; padding: {SMALL_GAP}px; }}
     QPushButton:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover {{ background: {c['hover']}; }}
@@ -161,7 +191,7 @@ def stylesheet():
     QToolTip {{ background: {c['surface']}; color: {c['text']}; border: 1px solid {c['line']};
         border-radius: {SMALL_GAP * 2}px; padding: {SMALL_GAP}px {GAP}px; }}
     QToolButton#hstSection {{ color: {c['text']}; font-weight: 600; border: 0; background: transparent;
-        min-height: {CONTROL}px; padding: 0 {SMALL_GAP}px 0 0; border-radius: {GAP}px; }}
+        min-height: {HEADER}px; padding: 0 {SMALL_GAP}px 0 0; border-radius: {GAP}px; }}
     QToolButton#hstSection:hover {{ color: {c['accent']}; }}
     QToolButton#hstSection:focus {{ color: {c['accent']}; }}
     QLabel#hstSecondary, QLineEdit#hstStatus, QLabel#hstContext {{

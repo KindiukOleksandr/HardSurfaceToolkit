@@ -611,9 +611,10 @@ def copy_step(pivot, translate, rotate, scale):
 
 
 def copy_transform(paths, count, translate=(0, 0, 0), rotate=(0, 0, 0), scale=1.0, pivot="Center",
-                   instance=False, replace=()):
+                   instance=False, replace=(), accumulate=True):
     """Make count copies of the selected objects, each one step further. replace: copies of an earlier run
-    deleted in the same Undo step (live edit). Returns the new copy paths."""
+    deleted in the same Undo step (live edit). accumulate=False gives every copy the same rotate and scale
+    while the offset still steps. Returns the new copy paths."""
     if not COPY_COUNT_RANGE[0] <= count <= COPY_COUNT_RANGE[1]:
         raise ValueError(f"Copies must be {COPY_COUNT_RANGE[0]} to {COPY_COUNT_RANGE[1]}.")
     if abs(scale) < 1e-6:
@@ -628,10 +629,11 @@ def copy_transform(paths, count, translate=(0, 0, 0), rotate=(0, 0, 0), scale=1.
         for path in transforms:
             point = shared if shared is not None else om.MVector(cmds.xform(path, query=True, worldSpace=True, rotatePivot=True))
             step = copy_step(point, translate, rotate, scale)
+            fixed = copy_step(point, (0, 0, 0), rotate, scale)
             world = om.MMatrix(cmds.xform(path, query=True, worldSpace=True, matrix=True))
             current = om.MMatrix()
-            for _ in range(count):
-                current = current * step
+            for k in range(1, count + 1):
+                current = current * step if accumulate else fixed * _translation(om.MVector(translate) * k)
                 made = cmds.instance(path)[0] if instance else cmds.duplicate(path, returnRootsOnly=True)[0]
                 full = path.rsplit("|", 1)[0] + "|" + made.rsplit("|", 1)[-1]
                 _ensure_settable([full], "translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ",
