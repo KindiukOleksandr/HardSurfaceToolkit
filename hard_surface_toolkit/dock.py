@@ -24,11 +24,6 @@ def _python_call(function):
             f"from hard_surface_toolkit.dock import {function}\n{function}()")
 
 
-def _mel_python(function):
-    command = _python_call(function).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-    return f'python("{command}")'
-
-
 def build():
     global _widget
     control = omui.MQtUtil.findControl(CONTROL)
@@ -47,12 +42,15 @@ def build():
 def show():
     if cmds.about(batch=True):
         raise RuntimeError("Open the Maya desktop to use the toolkit.")
+    # uiScript from Python is stored as Python and wrapped in python() by Maya: a MEL python() call here was
+    # wrapped twice and failed on restart, leaving the dock empty (2026-12-08). Edit heals saved workspaces.
+    script = _python_call("build")
     if cmds.workspaceControl(CONTROL, exists=True):
-        cmds.workspaceControl(CONTROL, edit=True, restore=True)
+        cmds.workspaceControl(CONTROL, edit=True, restore=True, uiScript=script)
     else:
         cmds.workspaceControl(CONTROL, label=TITLE, retain=True, loadImmediately=True,
                               initialWidth=DOCK_WIDTH, initialHeight=DOCK_HEIGHT,
-                              minimumWidth=MIN_WIDTH, uiScript=_mel_python("build"))
+                              minimumWidth=MIN_WIDTH, uiScript=script)
     return build()
 
 

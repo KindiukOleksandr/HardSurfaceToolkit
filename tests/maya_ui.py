@@ -2,7 +2,9 @@
 
 import os
 from pathlib import Path
+import re
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 # Offscreen Qt has no fonts unless pointed at them; real glyph widths make the tab and row fit checks meaningful.
@@ -17,7 +19,7 @@ from maya import cmds
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hard_surface_toolkit import assets, bridge, geometry
-from hard_surface_toolkit.theme import BODY_PX, CARD_PAD, COLORS, FONT_FAMILY, ICONS, TAB_HEIGHT, LADDER_PAD, LADDER_PX, LADDER_ROW, LADDER_VALUE_PAD, SECONDARY_PX
+from hard_surface_toolkit.theme import BODY_PX, CARD_PAD, COLORS, CONTROL, FONT_FAMILY, ICONS, TAB_HEIGHT, LADDER_PAD, LADDER_PX, LADDER_ROW, SECONDARY_PX
 from hard_surface_toolkit.ladder import steps as ladder_steps
 from hard_surface_toolkit.ui import Toolkit
 
@@ -156,12 +158,18 @@ def run():
             page._tick()
             assert all(button.isEnabled() for button in page.quick_actions)
             assert page.quick_actions[0].text() == "Smart Unlock"
-            assert widget.context.text() == "1 objects  ·  cm", widget.context.text()
+            assert widget.context.text() == "1 object  ·  cm  ·  box_LP", widget.context.text()
             assert page.totals["Details"].text().startswith("SRC 1  ·  1 with history"), page.totals["Details"].text()
             cmds.select(cube + ".e[0:2]")
             widget.tabs.setCurrentIndex(2)
             page._tick()
-            assert widget.context.text() == "3 edges  ·  cm", "context must update on other tabs"
+            assert widget.context.text() == "3 edges  ·  cm  ·  box_LP", widget.context.text()
+            for selection, prefix in (([cube + ".f[*]"], "6 faces"), ([cube + ".vtx[0]"], "1 vertex"),
+                                      ([cube + ".map[0:1]"], "2 UVs"), ([cube, "renamed_HP"], "2 objects"),
+                                      ([], "No selection")):
+                cmds.select(selection, replace=True) if selection else cmds.select(clear=True)
+                page._tick()
+                assert widget.context.text().startswith(prefix + "  ·  cm"), widget.context.text()
             widget.tabs.setCurrentIndex(0)
             cmds.select(cube)
             page._tick()
@@ -175,6 +183,9 @@ def run():
                     widget.tabs.setCurrentIndex(tab)
                     app.processEvents()
                     content = widget.tabs.currentWidget()
+                    assert widget.context.width() == widget.status.width() >= 360
+                    assert widget.context.geometry().top() > widget.status.geometry().bottom()
+                    assert min(widget.context.font().pixelSize(), widget.status.font().pixelSize()) >= BODY_PX
                     assert content.height() > 150
                     assert content.width() <= widget.width()
                     assert widget.tabs.tabBar().sizeHint().width() <= widget.tabs.width(), (width, "tabs scroll")
@@ -228,6 +239,111 @@ def run():
             assert not widget.size_result.isEnabled()
             widget.tabs.setCurrentIndex(1)
             assert not widget.matrix_callbacks, "live size callbacks must stop outside Measure"
+            snap_target = cmds.polyCube(name="snapReference", width=6, height=2, depth=2)[0]
+            snap_source = cmds.polyCreateFacet(p=[(0, .8, .2), (.2, .2, .8), (.3, -.1, .1)])[0]
+            snap_buttons = {button.accessibleName(): button
+                            for button in widget.tabs.currentWidget().findChildren(QtWidgets.QPushButton)}
+            cmds.select(snap_target)
+            snap_buttons["Set Target surface snap"].click()
+            vertex = f"{snap_source}.vtx[0]"
+            cmds.select(vertex)
+            snap_buttons["Apply surface snap"].click()
+            assert widget.status.text().startswith("Snapped 1"), widget.status.text()
+            assert abs(cmds.pointPosition(vertex, world=True)[1] - 1) < 1e-6
+            cmds.delete(snap_target, snap_source)
+            keep_axis = next(control for control in widget.findChildren(QtWidgets.QFrame, "hstSegment")
+                             if control.accessibleName() == "Surface snap keep axis")
+            move_axis = next(control for control in widget.findChildren(QtWidgets.QFrame, "hstSegment")
+                             if control.accessibleName() == "Edge snap move axis")
+            plane_axis = next(control for control in widget.findChildren(QtWidgets.QFrame, "hstSegment")
+                              if control.accessibleName() == "Plane snap move axis")
+            weld = next(control for control in widget.findChildren(QtWidgets.QCheckBox)
+                        if control.accessibleName() == "Weld edge snap")
+            assert keep_axis.currentText() == "Auto"
+            edge_reference = cmds.polyCreateFacet(p=[(2, -2, 0), (5, -2, 0), (5, 2, 0), (3, 2, 0)])[0]
+            edge_source = cmds.polyCreateFacet(p=[(0, 0, 0), (-1, 0, 0), (0, 1, 0)])[0]
+            edge_mesh = cmds.polyUnite(edge_reference, edge_source, constructionHistory=False)[0]
+            cmds.select(edge_mesh + ".e[3]")
+            snap_buttons["Set Target surface snap"].click()
+            app.processEvents()
+            assert keep_axis.isHidden() and move_axis.isVisible() and weld.isVisible() and weld.isEnabled()
+            assert move_axis.currentText() == "Auto" and not weld.isChecked()
+            vertex = edge_mesh + ".vtx[4]"
+            cmds.select(vertex)
+            before = cmds.pointPosition(vertex, world=True)
+            weld.setChecked(True)
+            assert snap_buttons["Apply surface snap"].isEnabled(), widget.status.text()
+            assert "world X (Auto)" in widget.status.text(), widget.status.text()
+            assert cmds.pointPosition(vertex, world=True) == before
+            move_axis.setCurrentText("Y")
+            assert not snap_buttons["Apply surface snap"].isEnabled(), "Invalid axis must disable Apply"
+            move_axis.setCurrentText("Auto")
+            assert snap_buttons["Apply surface snap"].isEnabled(), widget.status.text()
+            snap_buttons["Apply surface snap"].click()
+            assert widget.status.text().startswith("Snapped 1"), widget.status.text()
+            assert cmds.polyEvaluate(edge_mesh, vertex=True) == 7
+            positions = [cmds.pointPosition(v, world=True) for v in cmds.ls(edge_mesh + ".vtx[*]", flatten=True)]
+            assert sum(all(abs(a - b) < 1e-6 for a, b in zip(point, (2.5, 0, 0))) for point in positions) == 1
+            assert not snap_buttons["Clear surface snap"].isEnabled(), "Weld changes edge IDs: target cleared"
+            cmds.undo()
+            assert cmds.polyEvaluate(edge_mesh, vertex=True) == 7
+            assert cmds.pointPosition(vertex, world=True) == before
+            weld.setChecked(False)
+            # 4 vertices -> Plane target auto-detected; Auto picks X (dominant normal) keeping Y untouched.
+            ramp = cmds.polyCreateFacet(p=[(3, 0, -2), (3, 0, 2), (4, 4, 2), (4, 4, -2)])[0]
+            probe = cmds.polyCreateFacet(p=[(0, 2, 0), (-1, 0, 0), (0, -1, 0)])[0]
+            cmds.select(ramp + ".vtx[0:3]")
+            snap_buttons["Set Target surface snap"].click()
+            app.processEvents()
+            assert plane_axis.isVisible() and not keep_axis.isVisible() and not move_axis.isVisible()
+            assert plane_axis.currentText() == "Auto"
+            cmds.select(probe + ".vtx[0]")
+            snap_buttons["Apply surface snap"].click()
+            assert all(abs(a - b) < 1e-5 for a, b in zip(cmds.pointPosition(probe + ".vtx[0]", world=True), (3.5, 2, 0)))
+            cmds.undo()
+            snap_buttons["Clear surface snap"].click()
+            assert not snap_buttons["Clear surface snap"].isEnabled()
+            # All 3 target layouts fit the supported dock and desktop sizes without horizontal scrolling.
+            for kind, select_fn, controls in (
+                ("surface", lambda: cmds.select(ramp), [keep_axis]),
+                ("edge", lambda: cmds.select(edge_mesh + ".e[3]"), [move_axis, weld]),
+                ("plane", lambda: cmds.select(ramp + ".vtx[0:3]"), [plane_axis]),
+            ):
+                select_fn()
+                snap_buttons["Set Target surface snap"].click()
+                for width, height in [(360, 480), *((w, h) for w in (1000, 1280, 1920, 2560) for h in (720, 1080))]:
+                    widget.resize(width, height)
+                    app.processEvents()
+                    assert widget.tabs.currentWidget().horizontalScrollBar().maximum() == 0, (width, height, kind)
+                    for control in controls:
+                        assert control.isVisible() and control.width() >= control.minimumSizeHint().width(), (
+                            width, kind, control.accessibleName(), control.width(), control.minimumSizeHint().width())
+                    if kind == "edge":
+                        assert move_axis.geometry().right() < weld.geometry().left()
+            snap_buttons["Clear surface snap"].click()
+            cmds.delete(edge_mesh, ramp, probe)
+            strip = cmds.polyCube(name="stripProbe")[0]
+            vertices = cmds.ls(f"{strip}.vtx[*]", flatten=True)
+            fixed = [v for v in vertices if cmds.pointPosition(v, local=True)[1] < 0]
+            moving = [v for v in vertices if v not in fixed]
+            cmds.scale(2, 1, 2, *fixed, relative=True, pivot=(0, 0, 0))
+            model = widget.tabs.currentWidget()
+            cancel = model.findChild(QtWidgets.QPushButton, "hstStripCancel")
+            apply = next(b for b in model.findChildren(QtWidgets.QPushButton) if b.accessibleName() == "Apply strip preview")
+            slider = model.findChild(QtWidgets.QSlider, "hstStripReduction")
+            cmds.select(moving)
+            x, y, z = cmds.pointPosition(moving[0], local=True)
+            slider.setValue(50)
+            assert widget.status.text().startswith("Blue: result"), widget.status.text()
+            assert cmds.pointPosition(moving[0], local=True) == [x, y, z]
+            cancel.click()
+            assert slider.value() == 0 and not apply.isEnabled(), (slider.value(), apply.isEnabled(), widget.status.text())
+            assert cmds.pointPosition(moving[0], local=True) == [x, y, z]
+            slider.setValue(50)
+            apply.click()
+            assert widget.status.text().startswith("Moved 4 vertices"), widget.status.text()
+            assert all(abs(a - b) < 1e-6 for a, b in zip(cmds.pointPosition(moving[0], local=True), (x * 1.5, y, z * 1.5)))
+            cmds.delete(strip)
             cmds.select(cube + ".e[0:1]")
             widget.bevel_width.setValue(0.05)
             faces = cmds.polyEvaluate(cube, face=True)
@@ -252,22 +368,44 @@ def run():
             next(b for b in widget.tabs.currentWidget().findChildren(QtWidgets.QPushButton) if b.text() == "Fix").click()
             assert widget.status.text().startswith("Fixed 2 n-gons") and cmds.polyEvaluate(capped, face=True) == 22, widget.status.text()
             assert widget.issues.item(0, 0).text() == "No issues found"
-            # Copy and Transform: a value change rebuilds the last copies while the source stays selected.
+            # Copy and Transform: copies go into a group; while it (or a copy) is selected, value edits rebuild it after a pause.
             widget.tabs.setCurrentIndex(2)
             model_page = widget.tabs.currentWidget()
             meshes = lambda: len(cmds.ls(type="mesh", noIntermediate=True))
+
+            def settle():
+                deadline = time.monotonic() + 2
+                while widget.copy_timer.isActive() and time.monotonic() < deadline:
+                    app.processEvents()
+                app.processEvents()
+
             source = cmds.polyCube(name="bolt")[0]
             cmds.select(source)
             before = meshes()
-            copies_box = next(b for b in model_page.findChildren(QtWidgets.QSpinBox) if b.toolTip() == "" and b.maximum() == geometry.COPY_COUNT_RANGE[1])
-            copies_box.setValue(3)
+            copies_box = next(b for b in model_page.findChildren(QtWidgets.QSpinBox) if b.objectName() != "hstVector" and b.maximum() == geometry.COPY_COUNT_RANGE[1])
+            copies_box.setValue(3)  # Linear mode: 3 copies
+            settle()
             next(b for b in model_page.findChildren(QtWidgets.QPushButton) if b.text() == "Copy").click()
             assert meshes() == before + 3, widget.status.text()
-            copies_box.setValue(5)
-            assert meshes() == before + 5 and cmds.ls(selection=True) == ["bolt"], widget.status.text()
+            group = cmds.ls(selection=True, long=True)[0]
+            assert geometry.copy_group([group]) == group, group
+            for value in (4, 5):  # one drag: two edits, one rebuild (5 copies)
+                copies_box.setValue(value)
+            assert meshes() == before + 3 and widget.copy_timer.isActive()
+            settle()
+            assert meshes() == before + 5 and cmds.ls(selection=True, long=True) == [group], widget.status.text()
             cmds.select(clear=True)
             copies_box.setValue(2)
-            assert meshes() == before + 5, "copies rebuilt without their source selected"
+            settle()
+            assert meshes() == before + 5, "copies rebuilt without their group selected"
+            cmds.select(geometry.group_copies(group)[0])  # reselect a copy: promotes to pattern group & loads its values
+            widget.assets.context_changed.emit("")
+            assert cmds.ls(selection=True, long=True) == [group] and copies_box.value() == 5, copies_box.value()
+            copies_box.setValue(1)  # 1 copy
+            settle()
+            assert meshes() == before + 1, widget.status.text()
+            next(b for b in model_page.findChildren(QtWidgets.QPushButton) if b.text() == "Bake").click()
+            assert geometry.copy_group([group]) is None and widget.status.text().startswith("Baked 1"), widget.status.text()
             widget.resize(360, 480)
             app.processEvents()
             for vector in model_page.findChildren(QtWidgets.QDoubleSpinBox, "hstVector"):
@@ -278,34 +416,52 @@ def run():
             turn_x.setValue(0)
             events, middle, none = QtCore.QEvent.Type, QtCore.Qt.MouseButton.MiddleButton, QtCore.Qt.MouseButton.NoButton
 
-            def mouse(kind, x, y, button=middle):
+            def mouse(kind, x, y, button=middle, modifiers=QtCore.Qt.KeyboardModifier.NoModifier):
                 point = QtCore.QPointF(x, y)
                 QtWidgets.QApplication.sendEvent(turn_x.lineEdit(), QtGui.QMouseEvent(
-                    kind, point, point, button, middle, QtCore.Qt.KeyboardModifier.NoModifier))
+                    kind, point, point, button, middle, modifiers))
 
-            mouse(events.MouseButtonPress, 100, 100)
+            y = turn_x.mapToGlobal(turn_x.rect().center()).y()  # press on the field's own row
+            mouse(events.MouseButtonPress, 100, y)
             still, start_pos = widget.ladder.popup.size(), widget.ladder.popup.pos()
-            field_y = turn_x.mapToGlobal(turn_x.rect().center()).y()
+
+            def cell(label):  # [step, value]: the current cell shows its value under the step
+                return [re.sub("<[^>]+>", "", part) for part in label.text().split("<br>")]
 
             def current_row_y():  # the step being used must sit on the field's row, wherever the step moved
                 label = next(l for l in widget.ladder.labels if l.property("current"))
                 return label.mapToGlobal(label.rect().center()).y()
-            assert widget.ladder.popup.isVisible() and [l.text().split()[0] for l in widget.ladder.labels] == ["100", "10", "1", "0.1"]
-            assert abs(current_row_y() - field_y) <= 1, (current_row_y(), field_y)
+            assert widget.ladder.popup.isVisible() and [cell(l)[0] for l in widget.ladder.labels] == ["100", "10", "1", "0.1"]
+            assert abs(current_row_y() - y) <= 1, (current_row_y(), y)
             assert abs(widget.ladder.popup.geometry().center().x() - 100) <= 1  # centered on the pressed point (global 100)
             limited = QtWidgets.QDoubleSpinBox(minimum=0, maximum=10, decimals=1)
             assert ladder_steps(limited) == [10, 1, 0.1], ladder_steps(limited)
-            value_end = max(l.fontMetrics().horizontalAdvance(l.text()) for l in widget.ladder.labels) + 2 * LADDER_PAD
-            assert widget.ladder.popup.width() - value_end >= LADDER_VALUE_PAD, (widget.ladder.popup.width(), value_end)
-            mouse(events.MouseMove, 100 + LADDER_PX * 5, 100, none)
-            assert turn_x.value() == 5, turn_x.value()
-            mouse(events.MouseMove, 100 + LADDER_PX * 5, 100 - LADDER_ROW, none)
-            mouse(events.MouseMove, 100 + LADDER_PX * 7, 100 - LADDER_ROW, none)
+            assert widget.ladder.popup.width() <= turn_x.width(), (widget.ladder.popup.width(), turn_x.width())  # compact column
+            for label in widget.ladder.labels:
+                assert label.sizeHint().height() <= LADDER_ROW, (label.text(), label.sizeHint().height())
+            step = lambda: cell(next(l for l in widget.ladder.labels if l.property("current")))
+            far = 100 + widget.ladder.popup.width()  # well off the ladder column
+            mouse(events.MouseMove, 100, y - LADDER_ROW // 2 + 2, none)  # still inside the start cell: no new step yet
+            assert step()[0] == "1", step()
+            mouse(events.MouseMove, 100, y - LADDER_ROW // 2 - 2, none)  # entered the cell above: 10
+            mouse(events.MouseMove, 100 + LADDER_PX * 2, y - LADDER_ROW // 2 - 2, none)
+            assert turn_x.value() == 20 and step()[0] == "10", (turn_x.value(), step())
+            moved = int((far - 100) / LADDER_PX) * 10  # measured from where the step was picked
+            mouse(events.MouseMove, far, y + LADDER_ROW * 2, none)  # off the ladder: vertical drift keeps the step
+            assert step()[0] == "10" and turn_x.value() == moved, (step(), turn_x.value())
+            assert step()[1] == turn_x.text(), step()  # the value sits under its step
+            mouse(events.MouseMove, 100, y, none)  # back over the ladder on the start row: step 1, no jump
+            assert step()[0] == "1" and turn_x.value() == moved, (step(), turn_x.value())
+            mouse(events.MouseMove, 100 + LADDER_PX * 5, y, none)
             assert widget.ladder.popup.size() == still, (widget.ladder.popup.size(), still)  # ladder never resizes
             assert widget.ladder.popup.pos() == start_pos, "the ladder must stay still while a step is picked"
             assert widget.ladder.popup.windowFlags() & QtCore.Qt.WindowType.WindowTransparentForInput
-            mouse(events.MouseButtonRelease, 100 + LADDER_PX * 7, 100 - LADDER_ROW)
-            assert turn_x.value() == 25 and not widget.ladder.popup.isVisible(), turn_x.value()
+            mouse(events.MouseButtonRelease, 100 + LADDER_PX * 5, y)
+            assert turn_x.value() == moved + 5 and not widget.ladder.popup.isVisible(), turn_x.value()
+            mouse(events.MouseButtonPress, 100, y, modifiers=QtCore.Qt.KeyboardModifier.ControlModifier)  # Houdini reset
+            mouse(events.MouseButtonRelease, 100, y)
+            assert turn_x.value() == 0 and not widget.ladder.popup.isVisible(), turn_x.value()
+            turn_x.setValue(25)
             # Unreal-style reset arrow: shown only while a field in its row differs from the default.
             reset = turn_x.parentWidget().parentWidget().findChild(QtWidgets.QToolButton, "hstReset")
             assert not reset.isHidden()
@@ -361,9 +517,25 @@ def run():
             assert copy_x.currentText() == "Center"
             align_x.setCurrentText("Center")
             assert all(f.accessibleName() for f in model_page.findChildren(QtWidgets.QAbstractSpinBox))
+            # Arrange -> Align and pivot -> Angle: Set Angle + Match + Undo.
+            arrange_btns = {b.accessibleName(): b for b in model_page.findChildren(QtWidgets.QPushButton)}
+            assert not arrange_btns["Match angle"].isEnabled()
+            ang_ref = cmds.polyCube(width=4, height=0.5, depth=1)[0]
+            cmds.rotate(0, 0, -6.0, ang_ref)
+            ang_obj = cmds.polyCylinder(radius=0.2, height=4, axis=(1, 0, 0))[0]
+            cmds.select(f"{ang_ref}.f[1]")
+            arrange_btns["Set angle target"].click()
+            assert arrange_btns["Match angle"].isEnabled() and "6.00" in widget.status.text(), widget.status.text()
+            cmds.select(ang_obj)
+            arrange_btns["Match angle"].click()
+            assert widget.status.text().startswith("Rotated 1"), widget.status.text()
+            cmds.undo()
+            cmds.delete(ang_ref, ang_obj)
             widget.resize(360, 720)
             app.processEvents()
-            assert model_page.verticalScrollBar().maximum() < 280, model_page.verticalScrollBar().maximum()  # was 324 with per-axis rows; +1 row Copy Space, +1 Components pivot (2026-12-07)
+            # Keep the measured Arrange content budget independent of the shared two-line footer.
+            footer_extra = widget.status.height() + widget.context.height() - CONTROL
+            assert model_page.verticalScrollBar().maximum() <= 680 + footer_extra, model_page.verticalScrollBar().maximum()
             # Wide docks flow cards into columns that hug their content; narrow docks keep one column.
             assert widget.testAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
             for size, columns in ((360, 1), (1000, 2), (1920, 4)):
@@ -434,7 +606,104 @@ def run():
             again.deleteLater()
             settings.sync()
             assert settings.value("details", type=bool)
-            print("HST_UI_PASS: 9 sizes; contrast, Assets sync, Measure, Model, Bridge export, preflight block, history")
+            widget.tabs.setCurrentIndex(2)
+            board = cmds.polyCube(width=4, height=1, depth=0.2, subdivisionsX=4)[0]
+            cmds.select(board)
+            widget.assets.context_changed.emit("")
+            radial_button = next(b for b in model_page.findChildren(QtWidgets.QPushButton) if b.text() == "Radial")
+            radial_button.click()
+            spins = {b.accessibleName(): b for b in model_page.findChildren(QtWidgets.QAbstractSpinBox)}
+            fit = next(b for b in model_page.findChildren(QtWidgets.QCheckBox) if b.text() == "Fit")
+            instance = next(b for b in model_page.findChildren(QtWidgets.QCheckBox) if b.text() == "Instance")
+            spins["Count"].setValue(8)
+            fit.click()
+            spins["Bend"].setValue(100)
+            spins["Gap"].setValue(0.1)
+            assert not instance.isEnabled()
+            next(b for b in model_page.findChildren(QtWidgets.QPushButton) if b.text() == "Copy").click()
+            ring = cmds.ls(selection=True, long=True)[0]
+            assert len(geometry.group_copies(ring)) == 8 and "Fitted radius" in widget.status.text(), widget.status.text()
+            spins["Count"].setValue(6)
+            settle()
+            assert len(geometry.group_copies(ring)) == 6, widget.status.text()
+            cmds.undo()
+            app.processEvents()
+            assert len(geometry.group_copies(ring)) == spins["Count"].value() == 8
+            spins["Bend"].setValue(0)
+            twist = spins["Twist"]
+            twist.setValue(-30)
+            settle()
+            assert not instance.isEnabled() and geometry.copy_recipe(ring)["radial"]["twist"] == -30
+            cmds.undo()
+            app.processEvents()
+            assert twist.value() == 0 and spins["Bend"].value() == 100
+            for width, height in [(360, 480), *((w, h) for w in (1000, 1280, 1920, 2560) for h in (720, 1080))]:
+                widget.resize(width, height)
+                app.processEvents()
+                assert spins["Gap"].isVisible() and twist.isVisible() and not copies_box.isVisible()
+                assert model_page.horizontalScrollBar().maximum() == 0, (width, height)
+                for button in radial_button.parentWidget().findChildren(QtWidgets.QPushButton):
+                    assert button.width() >= button.fontMetrics().horizontalAdvance(button.text()), (width, button.text())
+            spins["Bend"].setValue(0)
+            twist.setValue(40)
+            settle()
+            source_edit = next(b for b in model_page.findChildren(QtWidgets.QPushButton) if b.text() == "Edit Source")
+            outputs = geometry.group_copies(ring)
+            ids = [geometry._uuid(path) for path in outputs]
+            source = geometry._by_uuid(geometry.copy_recipe(ring)["sources"][0])
+            source_edit.click()
+            assert source_edit.text() == "Done" and cmds.getAttr(source + ".visibility"), widget.status.text()
+            assert cmds.ls(selection=True, long=True) == [source]
+            geometry.promote_copy_selection()
+            assert cmds.ls(selection=True, long=True) == [source]
+            _, targets = bridge.goz_targets(assets.shape_paths([source]))
+            assert set(targets[ring]) == set(assets.shape_paths(outputs))
+
+            def world_point(path):
+                return tuple(cmds.pointPosition(path + ".vtx[0]", world=True))
+
+            def await_edit(condition):
+                deadline = time.monotonic() + 2
+                while not condition() and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.001)
+                assert condition(), (widget.status.text(), [world_point(path) for path in outputs], before_points)
+
+            before_points = [world_point(path) for path in outputs]
+            cmds.move(0, 0.5, 0, source + ".vtx[0]", relative=True, objectSpace=True)
+            await_edit(lambda: all(world_point(path) != pt for path, pt in zip(outputs, before_points)))
+            changed_points = [world_point(path) for path in outputs]
+            cmds.undo()
+            await_edit(lambda: all(max(abs(a - b) for a, b in zip(world_point(path), pt)) < 1e-5
+                                   for path, pt in zip(outputs, before_points)))
+            cmds.redo()
+            await_edit(lambda: all(max(abs(a - b) for a, b in zip(world_point(path), pt)) < 1e-5
+                                   for path, pt in zip(outputs, changed_points)))
+            before_vertices = cmds.polyEvaluate(source, vertex=True)
+            cmds.polySubdivideFacet(source + ".f[0]", divisions=1, constructionHistory=True)
+            after_vertices = cmds.polyEvaluate(source, vertex=True)
+            assert after_vertices > before_vertices
+            await_edit(lambda: all(cmds.polyEvaluate(path, vertex=True) == after_vertices for path in outputs))
+            source_edit.click()
+            assert source_edit.text() == "Edit Source" and not cmds.getAttr(source + ".visibility")
+            assert cmds.ls(selection=True, long=True) == [ring]
+            cmds.undo()
+            await_edit(lambda: all(cmds.polyEvaluate(path, vertex=True) == before_vertices for path in outputs))
+            cmds.redo()
+            await_edit(lambda: all(cmds.polyEvaluate(path, vertex=True) == after_vertices for path in outputs))
+            assert [geometry._uuid(path) for path in geometry.group_copies(ring)] == ids
+            widget.tabs.setCurrentIndex(4)
+            checked, sent = [], []
+            original_send, original_review = bridge.goz_send, widget._review
+            try:
+                widget._review = lambda paths, allow_fix: (checked.append((paths, allow_fix)) or True, "Checked.")
+                bridge.goz_send = lambda paths, **_: sent.append(bridge.goz_targets(paths)) or "Sent test pattern."
+                click("Mesh")
+            finally:
+                bridge.goz_send, widget._review = original_send, original_review
+            assert len(sent) == 1 and not sent[0][0] and list(sent[0][1]) == [ring], sent
+            assert len(checked[0][0]) == 8 and checked[0][1] is False, checked
+            print("HST_UI_PASS: 9 sizes; contrast, Assets sync, Measure, Model, Radial, Edit Source + Undo, GoZ Mesh, Bridge export, preflight block, history")
         finally:
             page.shutdown()
             widget.close()

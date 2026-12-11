@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 import time
@@ -14,7 +15,7 @@ from maya import cmds, mel
 from maya.api import OpenMaya as om
 
 from . import geometry
-from .assets import FACE_MASK, ROLE_ATTR, ROLES, components, dag
+from .assets import FACE_MASK, ROLE_ATTR, ROLES, components, dag, kept_selection, shape_paths
 from .units import SCENE_CENTIMETERS_PER_UNIT as CM_PER_UNIT
 
 ID_ATTR = "hstAssetId"
@@ -91,16 +92,20 @@ def _measure(shape):
 def _snapshot(shape, name):
     """Copy evaluated geometry with baked world coordinates, without source history."""
     transform = cmds.createNode("transform", name=name)
-    selection = om.MSelectionList()
-    selection.add(transform)
-    source = _mesh_fn(shape)
-    copied = om.MFnMesh().copy(source.object(), selection.getDependNode(0))
-    om.MFnMesh(copied).setPoints(source.getPoints(om.MSpace.kWorld), om.MSpace.kObject)
-    cmds.sets(transform, edit=True, forceElement="initialShadingGroup")
-    # Mirrored source (negative scale): baked world points turn the faces inside out; restore the winding.
-    if source.dagPath().inclusiveMatrix().det4x4() < 0:
-        cmds.polyNormal(transform, normalMode=0, userNormalMode=0, constructionHistory=False)
-    geometry.remove_creases(transform)  # zero entries (Maya crease tools, older Uncrease) reach ZBrush as creases
+    try:
+        selection = om.MSelectionList()
+        selection.add(transform)
+        source = _mesh_fn(shape)
+        copied = om.MFnMesh().copy(source.object(), selection.getDependNode(0))
+        om.MFnMesh(copied).setPoints(source.getPoints(om.MSpace.kWorld), om.MSpace.kObject)
+        cmds.sets(transform, edit=True, forceElement="initialShadingGroup")
+        # Mirrored source (negative scale): baked world points turn the faces inside out; restore the winding.
+        if source.dagPath().inclusiveMatrix().det4x4() < 0:
+            cmds.polyNormal(transform, normalMode=0, userNormalMode=0, constructionHistory=False)
+        geometry.remove_creases(transform)  # zero entries (Maya crease tools, older Uncrease) reach ZBrush as creases
+    except Exception:
+        cmds.delete(transform)
+        raise
     return transform
 
 
@@ -319,6 +324,10 @@ GOZ_PORT = "127.0.0.1:5555"
 GOZ_MAP = "hst_goz_map.json"
 GOZ_PREFIX = "hst_"
 GOZ_MESH_PREFIX = "GoZMesh_"
+GOZ_HEADER_BYTES, GOZ_FACES, GOZ_CREASES = 32, 0x4E21, 0x9C42  # .GoZ layout (probed 2026-12-08)
+GOZ_POLYPAINT = 0x88B9
+GOZ_UNSET_COLOR = (-1.0, -1.0, -1.0, -1.0)
+GOZ_NEUTRAL_COLOR = (1.0, 1.0, 1.0, 1.0)
 PIECE_SUFFIX = "_piece"
 MERGE_DISTANCE_CM = .001
 GOZ_LEFTOVERS = ("shadingEngine", "lambert", "blinn", "phong", "materialInfo", "objectSet")
@@ -379,10 +388,15 @@ def goz_update():
         cmds.inViewMessage(assistMessage="GoZ: " + message, position="topCenter", fade=True)
 
 
-def _goz_name(shape, taken):
-    base = GOZ_PREFIX + re.sub(r"[^A-Za-z0-9_]", "_", cmds.listRelatives(shape, parent=True)[0].rsplit(":", 1)[-1])
+def _goz_name(shape, taken, reserved=()):
+    return _goz_unique_name(cmds.listRelatives(shape, parent=True, fullPath=True)[0], taken, reserved=reserved)
+
+
+def _goz_unique_name(node, taken, suffix="", reserved=()):
+    leaf = node.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+    base = GOZ_PREFIX + re.sub(r"[^A-Za-z0-9_]", "_", leaf) + suffix
     name, index = base, 1
-    while name in taken or cmds.objExists(name):
+    while name in taken or name in reserved or cmds.objExists(name):
         index += 1
         name = "{}{}".format(base, index)
     taken.add(name)
@@ -421,7 +435,50 @@ def _progress(total, title):
         cmds.progressBar(bar, edit=True, endProgress=True)
 
 
-def _goz_launch(project, names, launch, ngons=0):
+def _goz_chunks(data):
+    """{tag: (offset, size)} of a .GoZ (u32 tag, u32 size incl. header) and the offset of its zero end tag."""
+    chunks, offset = {}, GOZ_HEADER_BYTES
+    while offset + 8 <= len(data):
+        tag, size = struct.unpack_from("<II", data, offset)
+        if not tag or size < 8:
+            break
+        chunks[tag] = (offset, size)
+        offset += size
+    return chunks, offset
+
+
+def _goz_creases(path, shape):
+    """gozMaya drops the crease flag of a triangle's closing edge (probe 2026-12-08), so a crease between two
+    triangles or on a triangle border never reached ZBrush. Rewrite the flags from Maya's creases over the faces
+    gozMaya wrote: one byte per face, 2 bits per face edge (corner k to k+1), 1 = creased. Split n-gon diagonals
+    are never creased. A triangle is stored as a quad with a -1 corner; gozMaya reads neither slot 2 nor 3 as its
+    closing edge, so that edge sets both (slot 3 cannot name another edge)."""
+    mesh = _mesh_fn(shape)
+    try:
+        ids, values = mesh.getCreaseEdges()
+    except RuntimeError:  # never creased
+        return
+    creased = {frozenset(mesh.getEdgeVertices(e)) for e, value in zip(ids, values) if value > 0}
+    if not creased:
+        return
+    data = bytearray(path.read_bytes())
+    chunks, end = _goz_chunks(data)
+    start = chunks[GOZ_FACES][0]
+    count = struct.unpack_from("<Q", data, start + 8)[0]
+    flags = bytearray(count)
+    for face in range(count):
+        corners = [v for v in struct.unpack_from("<4i", data, start + 16 + 16 * face) if v >= 0]
+        for slot, vertex in enumerate(corners):
+            if frozenset((vertex, corners[(slot + 1) % len(corners)])) in creased:
+                flags[face] |= 1 << (2 * slot) | (1 << 6 if slot == 2 == len(corners) - 1 else 0)
+    # ponytail: both triangle slots until a live ZBrush check settles which one ZBrush reads (2026-12-08)
+    chunk = struct.pack("<IIQ", GOZ_CREASES, 16 + count, count) + flags
+    offset, size = chunks.get(GOZ_CREASES, (end, 0))
+    data[offset:offset + size] = chunk
+    path.write_bytes(bytes(data))
+
+
+def _goz_launch(project, names, launch, ngons=0, restore_ngons=True):
     objects = [str(project / n).replace("\\", "/") for n in names]
     (GOZ_ROOT / "GoZBrush" / "GoZ_ObjectList.txt").write_text("\n".join(objects) + "\n", encoding="utf-8")
     (GOZ_ROOT / "GoZBrush" / "GoZ_Application.txt").write_text("Maya", encoding="utf-8")
@@ -515,11 +572,40 @@ def zbrush_status(check=False):
     return "Connected" if state in ZB_ACCEPTED else "No answer: restart ZBrush once to load HST Bridge"
 
 
-def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, triangulate=False):
+def _goz_fill_unpainted(shape):
+    """gozMaya encodes unassigned vertices of a sparse color set as yellow."""
+    mesh = _mesh_fn(shape)
+    current = mesh.currentColorSetName()
+    if not current:
+        return
+    colors = mesh.getVertexColors(current, om.MColor(GOZ_UNSET_COLOR))
+    unset = [index for index, color in enumerate(colors) if tuple(color) == GOZ_UNSET_COLOR]
+    if unset:
+        mesh.setVertexColors([om.MColor(GOZ_NEUTRAL_COLOR)] * len(unset), unset)
+
+
+@contextmanager
+def _goz_snapshot(shapes, name):
+    snapshots = []
+    try:
+        for shape in shapes:
+            snapshots.append(_snapshot(shape, name))
+        if len(snapshots) == 1:
+            yield snapshots[0]
+        else:
+            combined = cmds.polyUnite(snapshots, name=name, constructionHistory=False, mergeUVSets=1)[0]
+            snapshots.append(combined)
+            yield combined
+    finally:
+        remaining = [node for node in dict.fromkeys(snapshots) if cmds.objExists(node)]
+        if remaining:
+            cmds.delete(remaining)
+
+
+def _goz_export(shapes, name, project, faces=None, fresh=True, merge=False, triangulate=False):
     """Export a world-space snapshot; the source mesh, its history and transform stay untouched.
     Returns the n-gon count GoZ splits on the way to ZBrush."""
-    snapshot = _snapshot(shape, name)
-    try:
+    with _goz_snapshot(shapes, name) as snapshot:
         if faces is not None:
             count = cmds.polyEvaluate(snapshot, face=True)
             drop = sorted(set(range(count)) - set(faces))
@@ -537,9 +623,12 @@ def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, trian
         # shared by every mesh of one send and changed between sends, so ZBrush added duplicates (2026-12-07).
         # Stable, unique per object, in ZBrush's own GoZMesh_<name> form.
         cmds.rename(cmds.listRelatives(snapshot, shapes=True, fullPath=True)[0], GOZ_MESH_PREFIX + name)
+        exported_shape, = cmds.listRelatives(snapshot, shapes=True, fullPath=True)
+        _goz_fill_unpainted(exported_shape)
         cmds.select(snapshot, replace=True)
         (project / (name + ".GoZ")).unlink(missing_ok=True)
         mel.eval('gozMaya -o "{}"'.format(str(project / name).replace("\\", "/")))
+        _goz_creases(project / (name + ".GoZ"), exported_shape)
         # Like Maxon's GoZBrushFromMaya.mel: an empty .ztn for a new object (ZBrush adds a subtool); a known object
         # keeps the .ztn ZBrush wrote, even when it names a parent tool, so ZBrush updates that subtool in place.
         # Resetting it made ZBrush add a same-named duplicate subtool (2026-12-07).
@@ -548,8 +637,6 @@ def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, trian
             (project / (name + ".ztn")).write_bytes(b"")
         else:
             (project / (name + ".ztn")).touch()
-    finally:
-        cmds.delete(snapshot)
     return ngons
 
 
@@ -567,32 +654,72 @@ def _goz_source(entry):
     return source if source and cmds.objExists(source) else ""
 
 
+def goz_targets(paths):
+    """Each live Copy group contributes all visible meshes, even when only a child was picked."""
+    regular, patterns = [], {}
+    editing = geometry.copy_edit_source()
+    for shape in dict.fromkeys(_shape(path) for path in paths):
+        group = geometry.copy_group([shape])
+        if group is None:
+            regular.append(shape)
+        elif group not in patterns:
+            visible = [path for path in shape_paths([group])
+                       if (not editing or not path.startswith(editing + "|")) and dag(path).isVisible()]
+            if not visible:
+                raise ValueError("Show at least one mesh in " + group.rsplit("|", 1)[-1] + " before sending.")
+            patterns[group] = visible
+    return regular, patterns
+
+
+def _goz_pattern_export(group, shapes, project, taken, known, active, merge, triangulate):
+    uid = cmds.ls(group, uuid=True)[0]
+    name = next((key for key, entry in known.items()
+                 if entry.get("kind") == "pattern" and entry.get("uuid") == uid and key not in taken), None)
+    fresh = name is None or active
+    if name is None:
+        name = _goz_unique_name(group, taken, "_sculpt", reserved=known)
+    taken.add(name)
+    with kept_selection():
+        ngons = _goz_export(shapes, name, project, fresh=fresh, merge=merge, triangulate=triangulate)
+    return name, _goz_entry("pattern", group, project / (name + ".GoZ")), ngons
+
+
 def goz_send(paths, launch=True, merge=False, triangulate=False, active=False):
-    """Send whole meshes. The ZBrush GoZ button returns them into the same objects. active: drop each mesh's
+    """Send whole meshes and one combined snapshot per live Copy group. Regular meshes return in place.
+    A combined snapshot returns as a new mesh beside its group. active: drop each mesh's
     ZBrush tool link, so it lands as a new subtool in the tool open in ZBrush; otherwise a known mesh follows its
     link and updates its subtool there, and ZBrush reopens that tool's saved .ztl when the tool is closed."""
-    shapes = [_shape(p) for p in paths]
-    if not shapes:
+    shapes, patterns = goz_targets(paths)
+    total = len(shapes) + len(patterns)
+    if not total:
         raise ValueError("Select at least one mesh")
     project = _goz_project()
     selection = cmds.ls(selection=True, long=True) or []
     taken, entries, known, ngons = set(), {}, _goz_map(project), 0
+    reserved = {key for key, entry in known.items() if entry.get("kind") == "pattern"}
     try:
-        with _progress(len(shapes), "GoZ: sending") as step:
+        with _progress(total, "GoZ: sending") as step:
+            # Export loose meshes first, so pattern file keys cannot collide with them in this send.
             for index, shape in enumerate(shapes, 1):
                 if not cmds.referenceQuery(shape, isNodeReferenced=True) and not _get(shape, ID_ATTR):
                     _set(shape, ID_ATTR, uuid.uuid4().hex)
-                name = _goz_name(shape, taken)
-                step(f"GoZ: sending {name} ({index}/{len(shapes)})")
+                name = _goz_name(shape, taken, reserved)
+                step(f"GoZ: sending {name} ({index}/{total})")
                 asset_id = _get(shape, ID_ATTR)
                 fresh = active or not asset_id or known.get(name, {}).get("id") != asset_id
-                ngons += _goz_export(shape, name, project, fresh=fresh,
+                ngons += _goz_export((shape,), name, project, fresh=fresh,
                                      merge=merge, triangulate=triangulate)
                 entries[name] = _goz_entry("mesh", shape, project / (name + ".GoZ"))
+            for index, (group, visible) in enumerate(patterns.items(), len(shapes) + 1):
+                step(f"GoZ: combining {len(visible)} meshes ({index}/{total})")
+                name, entry, split = _quiet(
+                    lambda: _goz_pattern_export(group, visible, project, taken, known, active, merge, triangulate))
+                entries[name] = entry
+                ngons += split
     finally:
         cmds.select(selection, replace=True) if selection else cmds.select(clear=True)
     _goz_map(project, entries)
-    return _goz_launch(project, entries, launch, ngons)
+    return _goz_launch(project, entries, launch, ngons, restore_ngons=not patterns)
 
 
 def goz_send_piece(launch=True, merge=False, triangulate=False):
@@ -613,7 +740,7 @@ def goz_send_piece(launch=True, merge=False, triangulate=False):
             for index, (shape, indices) in enumerate(by_shape.items(), 1):
                 name = _goz_name(shape, taken) + PIECE_SUFFIX
                 step(f"GoZ: sending {name} ({index}/{len(by_shape)})")
-                ngons += _goz_export(shape, name, project, indices, merge=merge, triangulate=triangulate)
+                ngons += _goz_export((shape,), name, project, indices, merge=merge, triangulate=triangulate)
                 entries[name] = _goz_entry("piece", shape, project / (name + ".GoZ"))
     finally:
         cmds.select(selection, replace=True)
@@ -719,6 +846,10 @@ def goz_receive():
                 engine = ((cmds.listConnections(source, type="shadingEngine") if source else None) or ["initialShadingGroup"])[0]
                 in_place = entry.get("kind") == "mesh" and source
                 parent = cmds.listRelatives(source, parent=True, fullPath=True)[0] if in_place else None
+                if entry.get("kind") == "pattern":
+                    group = cmds.ls(entry["uuid"], long=True, type="transform")
+                    if group:
+                        parent = (cmds.listRelatives(group[0], parent=True, fullPath=True) or [None])[0]
                 imported.append((path, entry, source if in_place else "", _quiet(lambda: _goz_import(path, parent, engine))))
             results = []
             cmds.undoInfo(openChunk=True, chunkName="HST GoZ Receive")
@@ -726,7 +857,7 @@ def goz_receive():
                 for index, (path, entry, source, uid) in enumerate(imported, 1):
                     step(f"GoZ: applying {path.name} ({index}/{len(imported)})")
                     original = cmds.ls(uid, long=True)[0]
-                    copy = original.rsplit("|", 1)[0] + "|" + cmds.duplicate(original)[0]
+                    copy = original.rsplit("|", 1)[0] + "|" + cmds.duplicate(original)[0].rsplit("|", 1)[-1]
                     if source:
                         results.append("{} {}".format(_goz_replace(source, copy), source.rsplit("|", 1)[-1]))
                     else:

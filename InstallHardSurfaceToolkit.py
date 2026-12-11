@@ -21,6 +21,8 @@ def setup():
 
         widget = active_dock._widget
         if widget is not None and isValid(widget):
+            if hasattr(widget, "copy_finish_source"):
+                widget.copy_finish_source(refresh=False, select_group=False)
             widget.assets.shutdown()
         if cmds.workspaceControl(active_dock.CONTROL, exists=True):
             cmds.deleteUI(active_dock.CONTROL)

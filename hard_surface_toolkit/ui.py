@@ -5,6 +5,7 @@ import html
 import json
 import os
 from pathlib import Path
+import time
 import traceback
 
 from maya import cmds
@@ -12,11 +13,14 @@ from PySide6 import QtCore as Q, QtGui as G, QtWidgets as W
 
 from . import assets, bridge, geometry, normals, units
 from maya.api import OpenMaya as om
+from maya.api import OpenMayaUI as omui
+from shiboken6 import isValid, wrapInstance
 
 from .table import AssetsPage, release_callbacks
 from .tools import ToolsPage
-from .theme import AXIS_COLORS, COLORS, PAGE_PAD, SCROLLBAR, ISSUE_ROWS, ROW_HEIGHT, CONTEXT_STRETCH, STATUS_STRETCH, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, CONTROL, GAP, ICON, SMALL_GAP, TAB_INSET, TARGET, justify_icon, ICONS, PAGE_MAX_WIDTH, MIN_WIDTH, RESET, VECTOR_FIELD, stylesheet
+from .theme import AXIS_COLORS, COLORS, PAGE_PAD, SCROLLBAR, ISSUE_ROWS, ROW_HEIGHT, DOCK_HEIGHT, DOCK_WIDTH, CARD_COLUMN_MIN, CARD_COLUMNS_MAX, CARD_MAX_WIDTH, CARD_PAD, CONTROL, GAP, ICON, SMALL_GAP, TAB_INSET, TARGET, justify_icon, ICONS, PAGE_MAX_WIDTH, MIN_WIDTH, RESET, VECTOR_FIELD, stylesheet
 from .ladder import ValueLadder
+from .theme import STRIP_HALO, STRIP_STROKE
 
 
 UNITS = ("in", "cm", "mm")
@@ -24,7 +28,9 @@ AXES = ("x", "y", "z")
 XYZ = tuple(axis.upper() for axis in AXES)
 DESTRUCTIVE = {"Delete History", "Freeze Transforms", "Reset Transforms"}
 SPACES = ("World", "Local")
-LIVE_DELAY_MS = 150      # live size recomputes this long after the last edit or drag step
+LIVE_DELAY_MS = 150      # live size and non-drag copy rebuilds run this long after the last edit
+LIVE_DRAG_MS = 16        # smooth ~60 FPS throttle while dragging a Copy/Wrap field on the value ladder
+SOURCE_PREVIEW_MS = 50   # poll the evaluated source while Edit Source is active
 LIVE_WATCH_LIMIT = 64    # selected transforms watched for live size
 HISTORY_FILE = "hardSurfaceToolkitHistory.jsonl"
 HISTORY_KEEP = 200       # entries kept on disk
@@ -46,6 +52,7 @@ class Toolkit(W.QWidget):
         self.card_stacks = []
         self.matrix_callbacks = []
         self.bevel_nodes = []
+        self.extrude_nodes = []
         self.live_timer = Q.QTimer(self, singleShot=True, interval=LIVE_DELAY_MS)
         self.live_timer.timeout.connect(self._refresh_size)
         self.destroyed.connect(lambda *_, c=self.matrix_callbacks: release_callbacks(c, {}))
@@ -61,7 +68,10 @@ class Toolkit(W.QWidget):
         self.tabs.addTab(self._bridge(), "Bridge")
         self.tools = ToolsPage(self.settings, self._run)
         self.tabs.addTab(self.tools, "Tools")
-        self.ladder = ValueLadder(self)
+        self.ladder = ValueLadder(self, reset=_restore)
+        for on_start, on_end in getattr(self, "ladder_hooks", ()):
+            self.ladder.drag_started.connect(on_start)
+            self.ladder.drag_finished.connect(on_end)
         for kind in (W.QAbstractSpinBox, W.QComboBox):
             for field in self.tabs.findChildren(kind):  # tabs join this widget only later, in the layout
                 self.ladder.attach(field)
@@ -89,17 +99,18 @@ class Toolkit(W.QWidget):
         self.status = W.QLineEdit(readOnly=True, placeholderText="No actions yet")
         self.status.setObjectName("hstStatus")
         self.status.setAccessibleName("Last action")
-        self.context = W.QLabel()
+        self.context = W.QLabel("No selection")
         self.context.setObjectName("hstContext")
         self.context.setAccessibleName("Selection and scene unit")
-        self.context.setAlignment(Q.Qt.AlignmentFlag.AlignRight | Q.Qt.AlignmentFlag.AlignVCenter)
+        self.context.setTextFormat(Q.Qt.TextFormat.PlainText)
+        self.context.setAlignment(Q.Qt.AlignmentFlag.AlignLeft | Q.Qt.AlignmentFlag.AlignVCenter)
         self.context.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
         self.assets.context_changed.connect(self.context.setText)
         self.assets.context_changed.connect(self.context.setToolTip)
-        status = W.QHBoxLayout()
+        status = W.QVBoxLayout()
         status.setSpacing(0)
-        status.addWidget(self.status, STATUS_STRETCH)
-        status.addWidget(self.context, CONTEXT_STRETCH)
+        status.addWidget(self.status)
+        status.addWidget(self.context)
         main.addLayout(status)
         self._apply_sections()
         for stack in self.card_stacks:
@@ -527,6 +538,338 @@ class Toolkit(W.QWidget):
     def _format(self, number):
         return f"{number:.{self.precision.value()}f}"
 
+    def _strip_controls(self, form, page):
+        target = None
+        candidates = ()
+        plan = selection = overlay = None
+        side, swapped = 0, False
+        maximum = geometry.STRIP_REDUCTION_RANGE[1]
+        slider = W.QSlider(Q.Qt.Orientation.Horizontal)
+        slider.setObjectName("hstStripReduction")
+        slider.setMinimumHeight(CONTROL)
+        slider.setRange(0, maximum)
+        slider.setAccessibleName("Strip reduction")
+        slider.setToolTip("Select a vertex or edge row, or the faces of a strip, then drag to preview.")
+        percent = W.QSpinBox(minimum=0, maximum=maximum, suffix="%")
+        percent.setAccessibleName("Strip reduction percent")
+        timer = Q.QTimer(page, interval=LIVE_DRAG_MS)
+
+        def current_selection():
+            return tuple(om.MGlobal.getActiveSelectionList().getSelectionStrings())
+
+        def reset():
+            nonlocal candidates, plan, selection, overlay, side, swapped
+            timer.stop()
+            if overlay is not None and isValid(overlay):
+                overlay.hide()
+                overlay.deleteLater()
+            candidates, plan, selection, overlay, side, swapped = (), None, None, None, 0, False
+            with Q.QSignalBlocker(slider), Q.QSignalBlocker(percent):
+                slider.setValue(0)
+                percent.setValue(0)
+            for control in (swap, next_side, cancel, apply):
+                control.setEnabled(False)
+
+        def refresh():
+            if selection != current_selection() or not plan.rows.dag.isValid() or not page.isVisible():
+                reset()
+                return
+            if overlay is not None and isValid(overlay):
+                overlay.sync()
+
+        def show_preview():
+            nonlocal overlay
+            if not cmds.about(batch=True):
+                if overlay is None or not isValid(overlay):
+                    overlay = _ModelOverlay(page, "hstStripOverlay")
+                overlay.positions(plan, slider.value())
+            apply.setEnabled(True)
+            cancel.setEnabled(True)
+            swap.setEnabled(True)
+            next_side.setEnabled(len(candidates) > 1)
+            timer.start()
+
+        def update_preview(value):
+            nonlocal candidates, plan, selection
+            percent.setValue(value)
+            if not value:
+                reset()
+                return
+            try:
+                started = plan is None
+                if started:
+                    candidates = geometry.strip_rows(target)
+                    plan = geometry.plan_strip(candidates[0])
+                    selection = current_selection()
+                show_preview()
+                if started:
+                    self._say("Blue: result. White: fixed. Click Apply to commit.")
+            except (RuntimeError, ValueError) as error:
+                reset()
+                self._say(str(error), failed=True)
+
+        def switch_side(reverse):
+            nonlocal side, swapped, plan
+            new_side = side if reverse else (side + 1) % len(candidates)
+            new_swap = not swapped if reverse else swapped
+            rows = candidates[new_side]
+            plan = geometry.plan_strip(rows.swapped() if new_swap else rows)
+            side, swapped = new_side, new_swap
+            show_preview()
+            return f"Side {side + 1} of {len(candidates)}. Blue: result. White: fixed."
+
+        def set_target():
+            nonlocal target
+            if target is not None:
+                target = None
+                target_button.setText("Set Target")
+                reset()
+                return "Automatic strip detection restored."
+            target = geometry.strip_target()
+            target_button.setText("Use Auto")
+            reset()
+            return "Target set. Select the row to move and drag the Strip slider."
+
+        def commit():
+            try:
+                if selection != current_selection():
+                    raise ValueError("Selection changed. Drag to start a new preview.")
+                count = geometry.apply_strip(plan, slider.value())
+                return f"Moved {count} vertices. Undo to revert."
+            finally:
+                reset()
+
+        def dismiss():
+            reset()
+            return "Strip preview canceled."
+
+        target_button = self._button("Set Target", set_target, tooltip="Optional: use the selected row as a manual target.")
+        next_side = self._button("Next Side", lambda: switch_side(False), tooltip="Use the other detected neighboring row.")
+        swap = self._button("Swap", lambda: switch_side(True), tooltip="Move the other row instead.")
+        cancel = self._button("Cancel", dismiss)
+        apply = self._button("Apply", commit, primary=True)
+        cancel.setObjectName("hstStripCancel")
+        apply.setAccessibleName("Apply strip preview")
+        form.addRow("Strip", self._row(slider, percent))
+        form.addRow("Target", self._row(target_button, next_side))
+        form.addRow("Preview", self._row(swap, cancel, apply))
+        slider.valueChanged.connect(update_preview)
+        percent.valueChanged.connect(slider.setValue)
+        timer.timeout.connect(refresh)
+        self.tabs.currentChanged.connect(lambda *_: reset() if self.tabs.currentWidget() is not page else None)
+        reset()
+
+    def _surface_snap_controls(self, form, page):
+        target = plan = picked = target_selection = overlay = None
+        axis = self._segmented(geometry.SURFACE_SNAP_AXES, "surfaceSnapAxis", "Auto",
+                               "Keep position along this local axis of the target. Auto uses its longest axis.")
+        axis.setAccessibleName("Surface snap keep axis")
+        move_axis = self._segmented(geometry.EDGE_SNAP_AXES, "edgeSnapAxis", "Auto",
+                                    "Move selected vertices along this world axis to the target edges. Auto picks the shortest valid hit.")
+        move_axis.setAccessibleName("Edge snap move axis")
+        weld = W.QCheckBox("Weld")
+        weld.setAccessibleName("Weld edge snap")
+        weld.setToolTip("Merge with target edges on the same mesh. Single-point joins can create non-manifold vertices. Capture again afterward.")
+        edge_controls = self._row(move_axis, weld)
+        plane_axis = self._segmented(geometry.PLANE_SNAP_AXES, "planeSnapAxis", "Auto",
+                                     "Auto slides along the world axis closest to the plane normal (keeps other axes straight). Normal projects orthogonally.")
+        plane_axis.setAccessibleName("Plane snap move axis")
+        target_label = W.QLabel()
+        target_label.setObjectName("hstSecondary")
+        target_label.setTextFormat(Q.Qt.TextFormat.PlainText)
+        target_label.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
+        timer = Q.QTimer(page, interval=LIVE_DRAG_MS)
+
+        def selection():
+            return tuple(om.MGlobal.getActiveSelectionList().getSelectionStrings())
+
+        sel_callback = None
+
+        def unwatch_selection():
+            nonlocal sel_callback
+            if sel_callback is not None:
+                try:
+                    om.MMessage.removeCallback(sel_callback)
+                except Exception:
+                    pass
+                sel_callback = None
+
+        def watch_selection():
+            nonlocal sel_callback
+            if sel_callback is None:
+                sel_callback = om.MEventMessage.addEventCallback("SelectionChanged", lambda *_: refresh())
+
+        def target_kind():
+            if isinstance(target, geometry.EdgeSnapTarget):
+                return "edge"
+            if isinstance(target, geometry.PlaneSnapTarget):
+                return "plane"
+            return "surface"
+
+        def sync_axis_row():
+            kind = target_kind()
+            snap_form.setRowVisible(axis, kind == "surface")
+            snap_form.setRowVisible(edge_controls, kind == "edge")
+            snap_form.setRowVisible(plane_axis, kind == "plane")
+            if kind == "edge":
+                can_weld = not target.virtual
+                weld.setEnabled(can_weld)
+                if not can_weld:
+                    weld.setChecked(False)
+
+        def clear_preview(*, keep_picked=False):
+            nonlocal plan, picked, overlay
+            if overlay is not None and isValid(overlay):
+                overlay.hide()
+                overlay.deleteLater()
+            plan = overlay = None
+            if not keep_picked:
+                picked = None
+            apply.setEnabled(False)
+
+        def reset_target():
+            nonlocal target, target_selection
+            timer.stop()
+            unwatch_selection()
+            clear_preview()
+            target = target_selection = None
+            text = "Mesh, faces, edges, or vertices"
+            target_label.setText(text)
+            target_label.setToolTip(text)
+            clear_btn.setEnabled(False)
+            sync_axis_row()
+
+        def compute_preview(*, announce=True):
+            nonlocal plan, picked, overlay
+            if target is None or not target.dag.isValid():
+                reset_target()
+                return
+            current = selection()
+            picked = current
+            if not current or current == target_selection or not any(".vtx[" in item for item in current):
+                clear_preview(keep_picked=True)
+                return
+            kind = target_kind()
+            try:
+                if kind == "edge":
+                    proposed = geometry.plan_edge_snap(target, move_axis.currentText(), weld=weld.isChecked())
+                    auto = " (Auto)" if move_axis.currentText() == "Auto" else ""
+                    direction = f"Moving along world {proposed.axis}{auto}"
+                elif kind == "plane":
+                    proposed = geometry.plan_plane_snap(target, plane_axis.currentText())
+                    auto = " (Auto)" if plane_axis.currentText() == "Auto" else ""
+                    direction = ("Projecting onto plane" if proposed.axis == "Normal"
+                                 else f"Moving along world {proposed.axis}{auto} to plane")
+                else:
+                    proposed = geometry.plan_surface_snap(target, axis.currentText())
+                    direction = f"Keeping target-local {proposed.axis}"
+            except ValueError as exc:
+                clear_preview(keep_picked=True)
+                if announce:
+                    self._say(str(exc), failed=True)
+                return
+            if not cmds.about(batch=True):
+                if overlay is None or not isValid(overlay):
+                    overlay = _ModelOverlay(page, "hstSurfaceSnapOverlay")
+                overlay.points(proposed.positions.values())
+            plan = proposed
+            apply.setEnabled(True)
+            if announce:
+                self._say(f"Previewing {len(plan.positions)} vertices. {direction}. Apply to snap.")
+
+        def refresh():
+            if target is None or not target.dag.isValid():
+                reset_target()
+                return
+            if not page.isVisible():
+                clear_preview()
+                return
+            if selection() != picked:
+                compute_preview(announce=True)
+            elif overlay is not None and isValid(overlay):
+                overlay.sync()
+
+        def set_target():
+            nonlocal target, target_selection, picked
+            clear_preview()
+            target = geometry.snap_target()
+            target_selection = picked = selection()
+            name = target.dag.fullPathName().split("|")[-2]
+            if isinstance(target, geometry.EdgeSnapTarget):
+                text = f"Line · {name}" if target.virtual else f"Edge · {name} · {len(target.edges)} edges"
+            elif isinstance(target, geometry.PlaneSnapTarget):
+                text = f"Plane · {name} · {len(target.vertices)} verts"
+            else:
+                text = f"Surface · {name} · {len(target.faces)} faces" if target.faces else f"Surface · {name}"
+            target_label.setText(text)
+            target_label.setToolTip(text)
+            clear_btn.setEnabled(True)
+            sync_axis_row()
+            watch_selection()
+            timer.start()
+            return f"Target set ({text}). Select vertices to preview live."
+
+        def apply_snap():
+            if target is None or not target.dag.isValid():
+                reset_target()
+                raise ValueError("Set a target first.")
+            if plan is None or picked != selection():
+                compute_preview(announce=False)
+            if plan is None:
+                # Re-run to surface the exact validation error to the user.
+                kind = target_kind()
+                if kind == "edge":
+                    geometry.plan_edge_snap(target, move_axis.currentText(), weld=weld.isChecked())
+                elif kind == "plane":
+                    geometry.plan_plane_snap(target, plane_axis.currentText())
+                else:
+                    geometry.plan_surface_snap(target, axis.currentText())
+                raise ValueError("Select the vertices to snap.")
+            kind = target_kind()
+            try:
+                if kind == "edge":
+                    count = geometry.apply_edge_snap(target, move_axis.currentText(), plan, weld=weld.isChecked())
+                    if weld.isChecked():
+                        reset_target()
+                elif kind == "plane":
+                    count = geometry.apply_plane_snap(target, plane_axis.currentText(), plan)
+                else:
+                    count = geometry.apply_surface_snap(target, axis.currentText(), plan)
+                return f"Snapped {count} vertices. Undo to revert." if count else "Selected vertices are already on the target."
+            finally:
+                if target is not None:
+                    clear_preview(keep_picked=True)
+
+        def clear_snap():
+            reset_target()
+            return "Snap target cleared."
+
+        def on_option_changed():
+            if target is not None and page.isVisible():
+                compute_preview(announce=True)
+
+        self._section(form, "Surface Snap")
+        capture = self._button("Set Target", set_target,
+                               tooltip="Capture selected mesh/faces (Surface), edges or 2 vertices (Edge/Line), or 3+ vertices (Plane).")
+        clear_btn = self._button("Clear", clear_snap, tooltip="Clear the active snap target and preview.")
+        apply = self._button("Apply", apply_snap, primary=True)
+        for button in (capture, clear_btn, apply):
+            button.setAccessibleName(f"{button.text()} surface snap")
+        form.addRow("Target", self._row(capture, target_label))
+        form.addRow("Keep axis", axis)
+        form.addRow("Move axis", edge_controls)
+        form.addRow("Move axis", plane_axis)
+        form.addRow("Snap", self._row(clear_btn, apply))
+        snap_form = form.form
+        axis.currentTextChanged.connect(lambda *_: on_option_changed())
+        move_axis.currentTextChanged.connect(lambda *_: on_option_changed())
+        plane_axis.currentTextChanged.connect(lambda *_: on_option_changed())
+        weld.toggled.connect(lambda *_: on_option_changed())
+        timer.timeout.connect(refresh)
+        page.destroyed.connect(unwatch_selection)
+        self.tabs.currentChanged.connect(lambda *_: clear_preview() if self.tabs.currentWidget() is not page else refresh())
+        reset_target()
+
     def _model(self):
         """Everything that changes the mesh shape: edges, subdivision, topology, normals."""
         page, form = self._form()
@@ -538,6 +881,8 @@ class Toolkit(W.QWidget):
         self.bevel_depth = W.QDoubleSpinBox(decimals=2, singleStep=0.1, minimum=geometry.BEVEL_DEPTH_RANGE[0],
                                             maximum=geometry.BEVEL_DEPTH_RANGE[1])
         self.bevel_depth.setToolTip("Profile curvature: 1 convex, 0 flat, -1 concave. Needs 2+ segments.")
+        self.extrude_thickness = W.QDoubleSpinBox(decimals=4, minimum=-1e6, maximum=1e6)
+        self.extrude_thickness.setToolTip("Even thickness in scene units on every face, bends included; negative goes inward.")
         segments, depth = geometry.BEVEL_PROFILES[profile.currentText()]
         self.bevel_segments.setValue(self.settings.value("bevelSegments", segments, type=int))
         self.bevel_depth.setValue(self.settings.value("bevelDepth", depth, type=float))
@@ -559,11 +904,22 @@ class Toolkit(W.QWidget):
             if nodes:
                 self._run(lambda: f"Edited {', '.join(geometry.edit_bevel(nodes, *self._bevel_values()))}. Undo to revert.")
 
+        def adjust_extrude(value):
+            self.settings.setValue("extrudeThicknessCm", geometry.centimeters(value))
+            nodes = geometry.bevel_target(self.extrude_nodes, "polyExtrudeFace")
+            if nodes and value:
+                self._run(lambda: f"Edited {', '.join(geometry.edit_extrude(nodes, value))}. Undo to revert.")
+
+        def extrude():
+            self.extrude_nodes = geometry.extrude(self.extrude_thickness.value())
+            return f"Extruded with {', '.join(self.extrude_nodes)}. Change Thickness to adjust it; Crease outlines the caps."
+
         def bevel():
             self.bevel_nodes = geometry.bevel(*self._bevel_values())
             return f"Beveled with {', '.join(self.bevel_nodes)}. Change width, segments or depth to adjust it."
 
         profile.currentTextChanged.connect(pick_profile)
+        self.extrude_thickness.valueChanged.connect(adjust_extrude)
         for box in (self.bevel_width, self.bevel_segments, self.bevel_depth):
             box.valueChanged.connect(adjust)
         self._section(form, "Edges")
@@ -572,6 +928,11 @@ class Toolkit(W.QWidget):
         form.addRow("Width", self.bevel_width)
         form.addRow("Segments", self.bevel_segments)
         form.addRow("Depth", self.bevel_depth)
+        form.addRow("Extrude", self._row(self.extrude_thickness, self._button(
+            "Extrude", extrude, tooltip="Extrude the selected faces at an even thickness with hard side rims. "
+                                        "Later Thickness edits adjust it while its mesh is selected.")))
+
+        self._strip_controls(form, page)
 
         crease_angle = self._number("creaseAngle", geometry.CREASE_ANGLE_DEFAULT, *geometry.CREASE_ANGLE_RANGE, decimals=0)
         crease_angle.setSuffix("°")
@@ -635,10 +996,41 @@ class Toolkit(W.QWidget):
         form.addRow("Find", self._button("Check", lambda: self._check_topology(),
                                          tooltip="Find non-manifold, zero-size, n-gon and open-border components."))
         form.addRow(self.issues)
+        fill_mode = self._segmented(geometry.VISIBLE_FILL_MODES, "fillHolesMode", "Smart",
+                                    "Smart: hard-surface cuts separating notches, parallel arch quads & clean corners. "
+                                    "Quads: quad-first concave-safe decomposition. "
+                                    "Cap: clean planar cap with hard rim shading.")
+
+        def fill_holes():
+            mode = fill_mode.currentText()
+            count = geometry.fill_holes(self._paths(), mode)
+            if not count:
+                return "No open borders in the selection."
+            return f"Filled {count:,} {'hole' if count == 1 else 'holes'} ({mode}). Undo to revert."
+
         form.addRow("Repair", self._row(self._button(
-            "Fix", fix, tooltip="Split n-gons into quad strips and collapse zero-length edges: within the selected components, or on whole selected meshes."), self._button(
-            "Fill Holes", lambda: f"Capped {geometry.fill_holes(self._paths())} holes with quads. Undo to revert.",
-            tooltip="Cap holes touching the selected edges, vertices or faces, or every hole of whole selected meshes, with quad strips.")))
+            "Fix", fix, tooltip="Split n-gons into clean quads and collapse zero-length edges: within the selected components, or on whole selected meshes."), self._button(
+            "Fill Holes", fill_holes,
+            tooltip="Cap holes touching the selected edges, vertices or faces, or every hole of whole selected meshes.")))
+        form.addRow("Fill mode", fill_mode)
+
+        self._plane = None  # (point, normal) from Set Plane; None: Flatten fits the selection's neighbors
+
+        def set_plane():
+            self._plane = geometry.fit_plane()
+            return "Plane set. Flatten moves the selection onto it until Clear."
+
+        def flatten():
+            count = geometry.flatten(self._plane)
+            return f"Flattened {count} vertices onto the {'set plane' if self._plane else 'plane of their neighbors'}. Undo to revert."
+
+        form.addRow("Flatten", self._row(self._button(
+            "Flatten", flatten, primary=True,
+            tooltip="Move the selected vertices straight onto a plane: the set one, or one fitted through the vertices "
+                    "sharing an edge with them."), self._button(
+            "Set Plane", set_plane, tooltip="Fit a plane through the selected vertices or faces (3 or more vertices) for Flatten."), self._button(
+            "Clear", lambda: (setattr(self, "_plane", None), "Plane cleared. Flatten uses the neighbors again.")[1],
+            tooltip="Forget the set plane.")))
 
         self._section(form, "Normals")
         form.addRow("Edges", self._row(*(self._button(label, lambda name=label: self._asset_action(name), tooltip=tip)
@@ -654,6 +1046,7 @@ class Toolkit(W.QWidget):
                                                     tooltip="Flip face direction on the selected meshes."),
                                        self._button("Weighted", lambda: self._asset_action("Weighted Normals"),
                                                     tooltip="Weight vertex normals by face angle and area.")))
+        self._surface_snap_controls(form, page)
         return page
 
     def _arrange(self):
@@ -683,6 +1076,40 @@ class Toolkit(W.QWidget):
                                  "Then hold D and click a face, edge or vertex to take its orientation; the pivot stays."),
             self._button("Reset Pivot", lambda: (geometry.reset_pivot(), "Pivot reset to Maya's default.")[1],
                          tooltip="Return the component pivot to Maya's default; D-click snaps position again.")))
+
+        angle_ref = None
+        angle_axis = self._segmented(geometry.ANGLE_MATCH_AXES, "alignAngleAxis", "Auto",
+                                     "Object local axis to align with the target direction. Auto picks the closest axis.")
+        angle_axis.setAccessibleName("Align angle axis")
+        angle_label = W.QLabel("Edge, 2 verts, or face")
+        angle_label.setObjectName("hstSecondary")
+        angle_label.setTextFormat(Q.Qt.TextFormat.PlainText)
+        angle_label.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
+
+        def set_angle():
+            nonlocal angle_ref
+            angle_ref = geometry.angle_target()
+            text = f"{angle_ref.kind} · {angle_ref.tilt:.2f}°"
+            angle_label.setText(text)
+            angle_label.setToolTip(text)
+            match_btn.setEnabled(True)
+            return f"Angle set ({text}). Select object(s) and click Match."
+
+        def do_match_angle():
+            count, turned = geometry.match_angle(self._paths(), angle_ref, angle_axis.currentText())
+            if turned <= 1e-4:
+                return "Selected objects already match the target angle."
+            return f"Rotated {count} {'object' if count == 1 else 'objects'} by {turned:.2f}°. Undo to revert."
+
+        set_angle_btn = self._button("Set Angle", set_angle,
+                                     tooltip="Capture slope direction from one edge, 2 vertices, faces, or 3+ vertices.")
+        match_btn = self._button("Match", do_match_angle,
+                                 tooltip="Rotate selected object(s) to match the captured angle along the chosen axis.")
+        set_angle_btn.setAccessibleName("Set angle target")
+        match_btn.setAccessibleName("Match angle")
+        match_btn.setEnabled(False)
+        form.addRow("Angle", self._row(set_angle_btn, match_btn, angle_label))
+        form.addRow("Axis", angle_axis)
 
         mirror_axis = self._segmented(XYZ, "mirrorAxisSeg", "X")
         plane = self._segmented(tuple(geometry.MIRROR_PLANES), "mirrorPlane",
@@ -743,76 +1170,843 @@ class Toolkit(W.QWidget):
             target.setPlaceholderText("Length, " + cmds.currentUnit(query=True, linear=True))
 
     def _copy_section(self, form):
-        """Houdini-style Copy and Transform; edits rebuild the last copies while their sources stay selected."""
-        count = W.QSpinBox(minimum=geometry.COPY_COUNT_RANGE[0], maximum=geometry.COPY_COUNT_RANGE[1])
-        count.setValue(self.settings.value("copyCount", geometry.COPY_COUNT_DEFAULT, type=int))
-        _default(count, geometry.COPY_COUNT_DEFAULT)
-        count.valueChanged.connect(lambda value: self.settings.setValue("copyCount", value))
+        """Live Linear, Grid and Radial copy patterns."""
+        mode = self._segmented(geometry.COPY_MODES, "copyMode", "Linear",
+                               "Linear: one Copies count steps along the full Move/Rotate vector (rows, diagonals, rings). "
+                               "Grid: Copies X/Y/Z match Move/Rotate by axis. Radial: arrange and bend copies around a pivot.")
+        linear_count = W.QSpinBox(minimum=geometry.COPY_COUNT_RANGE[0], maximum=geometry.COPY_COUNT_RANGE[1])
+        linear_count.setValue(self.settings.value("copyCount", geometry.COPY_COUNT_DEFAULT, type=int))
+        _default(linear_count, geometry.COPY_COUNT_DEFAULT)
+        linear_count.valueChanged.connect(lambda value: self.settings.setValue("copyCount", value))
+        linear_count.setToolTip("Number of copies along the full Move/Rotate step (source not included).")
+        radial_count = W.QSpinBox(minimum=2, maximum=1000)
+        radial_count.setValue(self.settings.value("copyRadialCount", 8, type=int))
+        _default(radial_count, 8)
+        radial_count.valueChanged.connect(lambda value: self.settings.setValue("copyRadialCount", value))
+        radial_count.setToolTip("Total items around the arc, including the source.")
+        radial = {}
+        for key, options in (("axis", XYZ), ("length_axis", ("Auto", *XYZ)),
+                             ("orientation", ("Keep", "Radial", "Tangent"))):
+            radial[key] = self._combo(options, f"copyRadial/{key}", geometry.RADIAL_DEFAULTS[key])
+        for key, limits, decimals in (("radius", (0.001, geometry.COPY_MOVE_RANGE[1]), 3),
+                                      ("angle", (0.01, 360.0), 2),
+                                      ("start", geometry.COPY_ROTATE_RANGE, 2),
+                                      ("bend", (0.0, 100.0), 1),
+                                      ("twist", geometry.COPY_ROTATE_RANGE, 2),
+                                      ("gap", (0.0, geometry.COPY_MOVE_RANGE[1]), 3)):
+            radial[key] = self._number(f"copyRadial/{key}", geometry.RADIAL_DEFAULTS[key], *limits, decimals)
+        for key in ("angle", "start", "twist"):
+            radial[key].setSuffix("°")
+        radial["bend"].setSuffix("%")
+        radial["auto_fit"] = W.QCheckBox("Fit")
+        radial["auto_fit"].setChecked(self.settings.value("copyRadial/auto_fit", False, type=bool))
+        _default(radial["auto_fit"], False)
+        radial["auto_fit"].toggled.connect(lambda value: self.settings.setValue("copyRadial/auto_fit", value))
+        for key, tip in {
+                "axis": "Rotation axis in the selected Space.",
+                "length_axis": "Source length axis used for tangent orientation, fitting and bending.",
+                "orientation": "Keep the source rotation, face outward (Radial), or follow the circle (Tangent).",
+                "radius": "Circle radius in scene units; Fit calculates it from source length and Gap.",
+                "angle": "Total arc angle; 360 closes the ring without repeating the source.",
+                "start": "Starting angle around the chosen axis.",
+                "bend": "Bend source geometry along the circle; Tangent only, disables Instance.",
+                "twist": "Pin the low end on the ring axis and rotate the high end around the ring. Use negative degrees to reverse.",
+                "auto_fit": "Calculate radius from source length, Count, Angle and Gap; Tangent only.",
+                "gap": "Space between fitted items in scene units."}.items():
+            radial[key].setToolTip(tip)
+        copies = []
+        for axis, default in zip(AXES, geometry.COPY_GRID_DEFAULT):
+            box = W.QSpinBox(minimum=geometry.COPY_COUNT_RANGE[0], maximum=geometry.COPY_COUNT_RANGE[1])
+            box.setValue(self.settings.value(f"copyGrid{axis}", default, type=int))
+            _default(box, default)
+            box.valueChanged.connect(lambda value, a=axis: self.settings.setValue(f"copyGrid{a}", value))
+            box.setToolTip(f"Total items along {axis.upper()} (source included), strictly paired with Move/Rotate {axis.upper()}.")
+            copies.append(box)
         move = [self._number(f"copyMove{a}", 0.0, *geometry.COPY_MOVE_RANGE, 2) for a in AXES]
         turn = [self._number(f"copyRotate{a}", 0.0, *geometry.COPY_ROTATE_RANGE, 1) for a in AXES]
         for box in turn:
             box.setSuffix("°")
         scale = self._number("copyScale", 1.0, *geometry.COPY_SCALE_RANGE, 3)
+        scatter = [self._number(f"copyScatter{a}", 0.0, *geometry.COPY_JITTER_RANGE, 2) for a in AXES]
+        seed = W.QSpinBox(minimum=geometry.COPY_SEED_RANGE[0], maximum=geometry.COPY_SEED_RANGE[1])
+        seed.setValue(self.settings.value("copySeed", 0, type=int))
+        _default(seed, 0)
+        seed.valueChanged.connect(lambda value: self.settings.setValue("copySeed", value))
+        seed.setToolTip("Random seed for Scatter; same seed reproduces the same layout.")
+        wrap_mode = W.QComboBox()
+        wrap_mode.addItems(geometry.COPY_WRAP_MODES)
+        wrap_mode.setCurrentText(self.settings.value("copyWrapMode", "Off"))
+        wrap_mode.currentTextChanged.connect(lambda value: self.settings.setValue("copyWrapMode", value))
+        _default(wrap_mode, "Off")
+        wrap_mode.setToolTip("Wrap pattern onto the chosen Surface: Stick (nearest point), Align (nearest + normal), "
+                             "Project (level raycast + smooth normal), Curve (arc-length walk: uniform spacing around corners), "
+                             "Deform (bend vertices keeping 3D thickness; disables Instance).")
+        wrap_offset = self._number("copyWrapOffset", 0.0, *geometry.COPY_WRAP_OFFSET_RANGE, 2)
+        wrap_offset.setToolTip("Normal offset from the wrap surface in scene units (+ pushes out, - sinks in for booleans).")
+        self.copy_wrap_surface = None  # current wrap surface DAG path (or None)
         pivot = self._segmented(geometry.PIVOT_SOURCES, "copyPivotSource", "Bounds",
-                                "Point the copies scale and rotate around: selection bounds (justified per axis), each object pivot, or the world origin.")
+                                "Point the copies scale and rotate around: selection bounds (justified per axis), each object pivot, "
+                                "the world origin, or the last selected object (not copied).")
         instance = W.QCheckBox("Instance")
         instance.setToolTip("Copies share the source mesh: edits to the source show on every copy.")
         instance.setChecked(self.settings.value("copyInstance", False, type=bool))
         instance.toggled.connect(lambda value: self.settings.setValue("copyInstance", value))
         _default(instance, False)
         space = self._segmented(geometry.COPY_SPACES, "copySpace", "World",
-                                "Axes Move and Rotate use: world, or each object's own orientation (along a tilted part).")
+                                "Axes Move, Rotate and Scatter use: pattern group (World) or each object's own orientation (Object).")
         spread = W.QCheckBox("Spread")
-        spread.setToolTip("Rotate is the total for the whole row: 360 makes a closed ring (source included), "
-                          "another angle an arc that ends there. Copies sets how many.")
+        spread.setToolTip("Rotate and Move are totals for each active axis: 360 makes a closed ring (source included), "
+                          "another angle an arc that ends there; Move is where the last copy lands.")
         spread.setChecked(self.settings.value("copySpread", False, type=bool))
         spread.toggled.connect(lambda value: self.settings.setValue("copySpread", value))
         _default(spread, False)
+        center = W.QCheckBox("Center")
+        center.setToolTip("Copies on both sides of the source along each active axis instead of one way "
+                          "(with Spread, over the total centered on it).")
+        center.setChecked(self.settings.value("copyCenter", False, type=bool))
+        center.toggled.connect(lambda value: self.settings.setValue("copyCenter", value))
+        _default(center, False)
         accumulate = W.QCheckBox("Accumulate")
         accumulate.setToolTip("On: each copy adds the rotate and scale again, like Houdini. Off: every copy gets the same rotate and scale; Move still spaces them.")
         accumulate.setChecked(self.settings.value("copyAccumulate", True, type=bool))
         accumulate.toggled.connect(lambda value: self.settings.setValue("copyAccumulate", value))
         _default(accumulate, True)
-        for box in (*move, *turn):
+        for box in (*copies, *move, *turn, *scatter):
             box.setMinimumWidth(VECTOR_FIELD)  # range-based size hints would widen the row past a compact dock
             box.setButtonSymbols(W.QAbstractSpinBox.ButtonSymbols.NoButtons)  # wheel, arrow keys and typing still work
             box.setObjectName("hstVector")
         for axis, box in zip(AXES, move):
-            box.setToolTip(f"Offset per copy along {axis.upper()} (world or object, see Space) in scene units.")
+            box.setToolTip(f"Offset per copy along {axis.upper()} (total with Spread; group or object, see Space) in scene units.")
         for axis, box in zip(AXES, turn):
             box.setToolTip(f"Rotation per copy around {axis.upper()} (total with Spread); see Accumulate and Space.")
-        for axis, box in zip(AXES * 2, (*move, *turn)):
+        for axis, box in zip(AXES, scatter):
+            box.setToolTip(f"Random offset amplitude along {axis.upper()} (±value, scene units); 0 disables scatter on {axis.upper()}.")
+        for axis, box in zip(AXES * 4, (*copies, *move, *turn, *scatter)):
             box.setProperty("axis", axis.upper())
         scale.setToolTip("Uniform scale per copy; with Accumulate, 0.9 shrinks each copy further.")
-        self.copy_run = None
+        self.copy_loading = False
+        self.copy_dragging = False
+        self.copy_drag_chunk = False
+        self.copy_rebuilding = False
+        self.copy_single_wrap = False  # True when the active single group is a 1-object wrap (count == 0)
+        self.copy_group = None  # primary active group (first selected)
+        self.copy_groups = []  # all selected live copy/wrap groups for multi-object editing
+        self.copy_dirty = set()  # parameter keys edited since last rebuild (multi-edit only patches these!)
+        self.last_copy_group = None  # remembered across picking a wrap surface
+        self.copy_wrap_cbs = []  # attribute callbacks on active wrapped group(s) for live surface glide
+        self.copy_undo_cbs = []  # global Undo/Redo callbacks so UI & geometry always stay in sync with hstCopyRecipe
+        self.source_edit_group = None
+        edited_groups = set()
+        source_state = None
+        self.copy_last_follow = 0.0
+        self.destroyed.connect(lambda *_, c=self.copy_wrap_cbs: release_callbacks(c, {}))
+        self.destroyed.connect(lambda *_, c=self.copy_undo_cbs: release_callbacks(c, {}))
+        self.destroyed.connect(lambda *_: geometry.set_copy_edit_source() if self.source_edit_group else None)
+        self.copy_timer = Q.QTimer(self, singleShot=True, interval=LIVE_DELAY_MS)  # one rebuild per pause, 60 FPS on drag
+        self.copy_follow_timer = Q.QTimer(self, singleShot=True, interval=0)  # post-gizmo 0 ms tick (no mid-setAttr fight)
+        self.copy_undo_timer = Q.QTimer(self, singleShot=True, interval=0)  # post-Undo/Redo UI + geometry resync
+        self.source_edit_timer = Q.QTimer(self, interval=SOURCE_PREVIEW_MS)
 
-        def run(replace=(), originals=None):
-            sources = self._paths()
-            originals = originals or geometry.copy_sources(sources)
-            copies = geometry.copy_transform(sources, count.value(), [b.value() for b in move], [b.value() for b in turn],
-                                             scale.value(), pivot.currentText(), instance.isChecked(), replace,
-                                             accumulate.isChecked(), [row.currentText() for row in justify], originals,
-                                             space.currentText(), spread.isChecked())
-            self.copy_run = (sources, copies, originals)
-            return f"Copied into {len(copies)} new objects. Change the values to adjust them; Undo to revert."
+        def edit_group(uid):
+            found = cmds.ls(uid, long=True, type="transform") if uid else []
+            return found[0] if found and cmds.attributeQuery(geometry.COPY_RECIPE, node=found[0], exists=True) else None
 
-        def adjust(*_):
-            if self.copy_run and assets.selection() == self.copy_run[0]:
-                self._run(lambda: run(self.copy_run[1], self.copy_run[2]))
+        def refresh_source():
+            nonlocal source_state
+            group = edit_group(self.source_edit_group)
+            if not group:
+                finish_source_edit(refresh=False)
+                return
+            try:
+                state = geometry.radial_source_state(group)
+                if state == source_state:
+                    return
+                if (source_state is not None and state[0] != source_state[0]
+                        and W.QApplication.mouseButtons() != Q.Qt.MouseButton.NoButton):
+                    return  # wait for the modeling tool to commit its topology edit
+                show_fitted_radius(geometry.refresh_radial_source(
+                    group, check_topology=source_state is None or state[0] != source_state[0]))
+                source_state = state
+                if self.status.property("failed"):
+                    self._say("Editing source.")
+            except (RuntimeError, ValueError) as error:
+                self._say(str(error), failed=True)
 
-        for box in (count, scale, *move, *turn):
-            box.valueChanged.connect(adjust)
-        for box in (instance, accumulate, spread):
-            box.toggled.connect(adjust)
-        space.currentTextChanged.connect(adjust)
+        def finish_source_edit(*, refresh=True, select_group=True):
+            uid = self.source_edit_group
+            if not uid:
+                return
+            group = edit_group(uid)
+            self.source_edit_timer.stop()
+            try:
+                if refresh and group:
+                    show_fitted_radius(geometry.refresh_radial_source(group))
+            finally:
+                self.source_edit_group = None
+                geometry.set_copy_edit_source()
+                if group and select_group:
+                    selection = om.MSelectionList()
+                    selection.add(group)
+                    om.MGlobal.setActiveSelectionList(selection)
+                sync_source_button()
+
+        def toggle_source_edit():
+            nonlocal source_state
+            if self.source_edit_group:
+                finish_source_edit()
+                return "Source hidden. Pattern updated."
+            if self.copy_timer.isActive():
+                self.copy_timer.stop()
+                rebuild()
+            groups = selected_groups()
+            if len(groups) != 1:
+                raise ValueError("Select a single radial pattern to edit its source.")
+            group = groups[0]
+            source = geometry.radial_edit_source(group)
+            source_state = geometry.radial_source_state(group)
+            self.source_edit_group = geometry._uuid(group)
+            edited_groups.add(self.source_edit_group)
+            geometry.set_copy_edit_source(source)
+            selection = om.MSelectionList()
+            selection.add(source)
+            om.MGlobal.setActiveSelectionList(selection)
+            self.source_edit_timer.start()
+            sync_source_button()
+            return "Editing source. Move vertices or add edges, then click Done."
+
+        def sync_source_button():
+            active = bool(self.source_edit_group)
+            source_edit_button.setText("Done" if active else "Edit Source")
+            groups = self.copy_groups
+            eligible = False
+            if len(groups) == 1 and cmds.objExists(groups[0]) and cmds.attributeQuery(
+                    geometry.COPY_RECIPE, node=groups[0], exists=True):
+                recipe = geometry.copy_recipe(groups[0])
+                eligible = (geometry._radial_deforms(recipe.get("radial")) and not recipe.get("external")
+                            and len(recipe["sources"]) == 1)
+            source_edit_button.setEnabled(active or eligible)
+            copy_form.setRowVisible(source_edit_button, active or eligible)
+
+        self.source_edit_timer.timeout.connect(refresh_source)
+        self.copy_finish_source = finish_source_edit
+
+        def reset_source_edit(*_):
+            finish_source_edit(refresh=False, select_group=False)
+            edited_groups.clear()
+
+        self.copy_undo_cbs.extend(om.MSceneMessage.addCallback(event, reset_source_edit)
+                                  for event in (om.MSceneMessage.kBeforeNew, om.MSceneMessage.kBeforeOpen))
+
+        def set_mixed(widget, is_mixed):
+            if bool(widget.property("mixed")) != bool(is_mixed):
+                widget.setProperty("mixed", bool(is_mixed))
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+
+        def live_rewrap():
+            groups = [g for g in self.copy_groups if cmds.objExists(g)]
+            if not groups or self.copy_rebuilding or self.copy_loading:
+                return
+            self.copy_rebuilding = True
+            self.copy_last_follow = time.monotonic()
+            try:
+                for g in groups:
+                    geometry.rewrap_copies(g)
+            except (RuntimeError, ValueError):
+                pass
+            finally:
+                self.copy_rebuilding = False
+
+        def on_wrap_attr(msg, plug, *_):
+            if self.copy_rebuilding or self.copy_loading or not (msg & om.MNodeMessage.kAttributeSet):
+                return
+            attr = plug.partialName(useLongNames=True, includeNodeName=False)
+            if not attr.startswith(("translate", "rotate", "scale")):
+                return
+            if not self.copy_follow_timer.isActive():
+                # Defer to next tick (0 ms) after Maya finishes setting all tx/ty/tz of this drag event
+                delay = 0 if (time.monotonic() - self.copy_last_follow >= 0.016) else 16
+                self.copy_follow_timer.start(delay)
+
+        def watch_wrap_group():
+            release_callbacks(self.copy_wrap_cbs, {})
+            for g in self.copy_groups:
+                if not g or not cmds.objExists(g) or not cmds.attributeQuery(geometry.COPY_RECIPE, node=g, exists=True):
+                    continue
+                rec = geometry.copy_recipe(g)
+                if rec.get("wrap_mode", "Off") == "Off" or not rec.get("wrap_surface"):
+                    continue
+                try:
+                    dag = assets.dag(g)
+                except RuntimeError:
+                    continue
+                self.copy_wrap_cbs.append(om.MNodeMessage.addAttributeChangedCallback(dag.node(), on_wrap_attr))
+
+        def build_patch(keys):
+            """Extract only the edited parameter values for multi-group patching."""
+            patch = {}
+            for key in keys:
+                if key == "mode":
+                    patch["mode"] = mode.currentText()
+                    if patch["mode"] == "Radial":
+                        patch["count"] = radial_count.value() - 1
+                elif key == "count":
+                    patch["count"] = radial_count.value() - 1 if mode.currentText() == "Radial" else linear_count.value()
+                elif isinstance(key, tuple):
+                    vec_key, axis_i = key
+                    if vec_key == "radial":
+                        patch[key] = radial_value(axis_i)
+                    else:
+                        src_boxes = {"grid": copies, "translate": move, "rotate": turn, "jitter": scatter, "justify": justify}[vec_key]
+                        patch[key] = src_boxes[axis_i].currentText() if vec_key == "justify" else src_boxes[axis_i].value()
+                elif key == "scale":
+                    patch["scale"] = scale.value()
+                elif key == "seed":
+                    patch["seed"] = seed.value()
+                elif key == "pivot":
+                    patch["pivot"] = pivot.currentText()
+                elif key == "space":
+                    patch["space"] = space.currentText()
+                elif key == "wrap_mode":
+                    patch["wrap_mode"] = wrap_mode.currentText()
+                elif key == "wrap_offset":
+                    patch["wrap_offset"] = wrap_offset.value()
+                elif key == "wrap_surface":
+                    patch["wrap_surface"] = self.copy_wrap_surface or ""
+                elif key in ("instance", "accumulate", "spread_total", "center"):
+                    box = {"instance": instance, "accumulate": accumulate, "spread_total": spread, "center": center}[key]
+                    if box.checkState() != Q.Qt.CheckState.PartiallyChecked:
+                        patch[key] = box.isChecked()
+            return patch
+
+        def run(group=None, single_wrap=False, groups=None):
+            finish_source_edit()
+            target = None
+            self.copy_rebuilding = True
+            try:
+                if groups and len(groups) > 1:
+                    patch = build_patch(self.copy_dirty)
+                    self.copy_dirty.clear()
+                    if not patch:
+                        return ""
+                    with assets.undo("Edit patterns"):
+                        for g in groups:
+                            geometry.apply_copy_patch(g, patch)
+                        cmds.select(groups, replace=True)
+                    watch_wrap_group()
+                    return f"Updated {len(groups)} patterns."
+                if not group:
+                    picked = cmds.ls(selection=True, objectsOnly=True, long=True) or []
+                    if single_wrap:
+                        meshes = [p for p in picked if assets.shape_paths([p]) and p != self.copy_wrap_surface]
+                        if not meshes:
+                            raise ValueError("Select at least one mesh to wrap.")
+                        if not self.copy_wrap_surface or not cmds.objExists(self.copy_wrap_surface):
+                            raise ValueError("Set a Wrap Surface first.")
+                        wmode = wrap_mode.currentText()
+                        if wmode == "Off":
+                            wmode = "Project"
+                            self.copy_loading = True
+                            try:
+                                wrap_mode.setCurrentText(wmode)
+                            finally:
+                                self.copy_loading = False
+                        self.copy_single_wrap = True
+                        group = self.copy_group = self.last_copy_group = geometry.copy_transform(
+                            assets.shape_paths(meshes), count=0, grid=None,
+                            wrap_surface=self.copy_wrap_surface, wrap_mode=wmode, wrap_offset=wrap_offset.value())
+                        self.copy_groups = [group]
+                        watch_wrap_group()
+                        return f"Wrapped {group.rsplit('|', 1)[-1]} onto {self.copy_wrap_surface.rsplit('|', 1)[-1]} ({wmode}). Use Slide to glide; Bake to finish."
+                    self.copy_single_wrap = False
+                    if pivot.currentText() == "Last" and len(picked) > 1:
+                        target, picked = picked[-1], picked[:-1]
+                    copy_vals = values()
+                    # Brand-new Copy starts clean at the object's location (never secretly teleports to an old Wrap surface!)
+                    copy_vals.update(wrap_surface="", wrap_mode="Off", wrap_offset=0.0)
+                    group = self.copy_group = self.last_copy_group = geometry.copy_transform(
+                        assets.shape_paths(picked), target=target, **copy_vals)
+                    self.copy_groups = [group]
+                    self.copy_loading = True
+                    try:
+                        wrap_mode.setCurrentText("Off")
+                    finally:
+                        self.copy_loading = False
+                    recipe = geometry.copy_recipe(group)
+                    sync_source_button()
+                    fitted = show_fitted_radius(recipe)
+                    watch_wrap_group()
+                    if recipe.get("radial"):
+                        return f"Arranged {recipe['count'] + 1} items per source." + fitted
+                    return f"Copied into {len(geometry.group_copies(group))} objects in {group.rsplit('|', 1)[-1]}. Drag any piece to move the pattern; Bake to unlock."
+                self.copy_dirty.clear()
+                vals = values()
+                if self.copy_single_wrap:
+                    vals["count"], vals["grid"], vals["radial"] = 0, None, None
+                geometry.copy_transform((), group=group, **vals)
+                recipe = geometry.copy_recipe(group)
+                sync_source_button()
+                fitted = show_fitted_radius(recipe)
+                self.last_copy_group = group
+                watch_wrap_group()
+                if recipe.get("radial"):
+                    return f"Arranged {recipe['count'] + 1} items per source." + fitted
+                n = len(geometry.group_copies(group))
+                return f"Updated {group.rsplit('|', 1)[-1]}." if self.copy_single_wrap else f"Rebuilt {n} copies in {group.rsplit('|', 1)[-1]}."
+            finally:
+                self.copy_rebuilding = False
+
+        def radial_value(key):
+            box = radial[key]
+            if isinstance(box, W.QCheckBox):
+                return box.isChecked()
+            return box.currentText() if isinstance(box, W.QComboBox) else box.value()
+
+        def values():
+            is_grid = mode.currentText() == "Grid"
+            is_radial = mode.currentText() == "Radial"
+            return dict(count=None if is_grid else radial_count.value() - 1 if is_radial else linear_count.value(),
+                        radial={key: radial_value(key) for key in radial} if is_radial else None,
+                        grid=[b.value() for b in copies] if is_grid else None,
+                        translate=[b.value() for b in move],
+                        rotate=[b.value() for b in turn], scale=scale.value(), jitter=[b.value() for b in scatter],
+                        seed=seed.value(), pivot=pivot.currentText(), instance=instance.isChecked(),
+                        accumulate=accumulate.isChecked(), justify=[row.currentText() for row in justify],
+                        space=space.currentText(), spread_total=spread.isChecked(), center=center.isChecked(),
+                        wrap_surface="" if is_radial else self.copy_wrap_surface or "",
+                        wrap_mode="Off" if is_radial else wrap_mode.currentText(),
+                        wrap_offset=wrap_offset.value())
+
+        def selected_groups():
+            return geometry.copy_groups(cmds.ls(selection=True, long=True) or [])
+
+        def selected_group():
+            groups = selected_groups()
+            return groups[0] if groups else None
+
+        def show_fitted_radius(recipe):
+            fitted = recipe.get("fitted_radius")
+            unit = cmds.currentUnit(query=True, linear=True)
+            result = f" Fitted radius {fitted:.3f} {unit}." if fitted is not None else ""
+            radial["radius"].setToolTip("Circle radius in scene units." + result)
+            radial["auto_fit"].setToolTip("Calculate radius from the source length, Count, Angle and Gap." + result)
+            for key in ("radius", "gap"):
+                radial[key].setSuffix(" " + unit)
+            return result
+
+        def clear_all_mixed():
+            for w in (mode, linear_count, radial_count, *radial.values(), *copies, *move, *turn, *scatter, scale, seed,
+                      pivot, space, wrap_mode, wrap_offset, *justify):
+                set_mixed(w, False)
+            for chk in (instance, accumulate, spread, center, radial["auto_fit"]):
+                chk.setTristate(False)
+
+        def load(*_, force=False):
+            """Promote child selection to its pattern group(s) and load single or multi-group recipes into the fields."""
+            geometry.promote_copy_selection()
+            groups = selected_groups()
+            if groups == self.copy_groups and not force:
+                return  # reloading during a drag would undo the values not yet applied
+            self.copy_groups = groups
+            self.copy_group = groups[0] if groups else None
+            self.copy_dirty.clear()
+            sync_source_button()
+            if not groups:
+                clear_all_mixed()
+                watch_wrap_group()
+                return
+            self.last_copy_group = groups[0]
+            recipes = [geometry._heal_copied_recipe(g, geometry.copy_recipe(g)) for g in groups]
+            recipe = recipes[0]
+            multi = len(recipes) > 1
+            self.copy_loading = True
+            try:
+                clear_all_mixed()
+                self.copy_single_wrap = (not multi and recipe.get("count") == 0 and recipe.get("grid") is None)
+                modes = ["Radial" if r.get("radial") is not None else "Grid" if r.get("grid") is not None else "Linear" for r in recipes]
+                mode.setCurrentText(modes[0])
+                set_mixed(mode, len(set(modes)) > 1)
+                if modes[0] == "Radial":
+                    cnts = [r["count"] + 1 for r in recipes]
+                    radial_count.setValue(cnts[0])
+                    set_mixed(radial_count, len(set(cnts)) > 1)
+                for key, box in radial.items():
+                    vals_r = [(r.get("radial") or geometry.RADIAL_DEFAULTS).get(key, geometry.RADIAL_DEFAULTS[key]) for r in recipes]
+                    if isinstance(box, W.QCheckBox):
+                        box.setTristate(len(set(vals_r)) > 1)
+                        box.setCheckState(Q.Qt.CheckState.PartiallyChecked if len(set(vals_r)) > 1 else
+                                          Q.Qt.CheckState.Checked if vals_r[0] else Q.Qt.CheckState.Unchecked)
+                    elif isinstance(box, W.QComboBox):
+                        box.setCurrentText(vals_r[0])
+                    else:
+                        box.setValue(vals_r[0])
+                    set_mixed(box, len(set(vals_r)) > 1)
+                show_fitted_radius(recipe)
+                if modes[0] == "Grid":
+                    for i, box in enumerate(copies):
+                        vals_i = [(r.get("grid") or [r["count"] + 1, 1, 1])[i] for r in recipes]
+                        box.setValue(vals_i[0])
+                        set_mixed(box, len(set(vals_i)) > 1)
+                elif modes[0] == "Linear" and not self.copy_single_wrap:
+                    cnts = [r["count"] for r in recipes]
+                    linear_count.setValue(cnts[0])
+                    set_mixed(linear_count, len(set(cnts)) > 1)
+                for boxes, key, fallback in ((move, "translate", (0.0, 0.0, 0.0)),
+                                             (turn, "rotate", (0.0, 0.0, 0.0)),
+                                             (scatter, "jitter", (0.0, 0.0, 0.0))):
+                    for i, box in enumerate(boxes):
+                        vals_i = [round(r.get(key, fallback)[i], 6) for r in recipes]
+                        box.setValue(vals_i[0])
+                        set_mixed(box, len(set(vals_i)) > 1)
+                for box, key, fallback in ((scale, "scale", 1.0), (seed, "seed", 0), (wrap_offset, "wrap_offset", 0.0)):
+                    vals_k = [round(r.get(key, fallback), 6) if isinstance(fallback, float) else r.get(key, fallback) for r in recipes]
+                    box.setValue(vals_k[0])
+                    set_mixed(box, len(set(vals_k)) > 1)
+                surfs = [r.get("wrap_surface") for r in recipes]
+                found_surf = cmds.ls(surfs[0], long=True) if surfs[0] else []
+                self.copy_wrap_surface = found_surf[0] if found_surf else None
+                sync_surface_label(mixed=len(set(surfs)) > 1)
+                wmodes = [r.get("wrap_mode", "Off") for r in recipes]
+                wrap_mode.setCurrentText(wmodes[0])
+                set_mixed(wrap_mode, len(set(wmodes)) > 1)
+                for check, key in ((instance, "instance"), (accumulate, "accumulate"), (spread, "spread_total"),
+                                   (center, "center")):
+                    states = {bool(r.get(key, False)) for r in recipes}
+                    if len(states) > 1:
+                        check.setTristate(True)
+                        check.setCheckState(Q.Qt.CheckState.PartiallyChecked)
+                    else:
+                        check.setTristate(False)
+                        check.setChecked(next(iter(states)))
+                for row, key in ((pivot, "pivot"), (space, "space")):
+                    vals_r = [r.get(key) for r in recipes]
+                    row.setCurrentText(vals_r[0])
+                    set_mixed(row, len(set(vals_r)) > 1)
+                for i, row in enumerate(justify):
+                    vals_j = [r["justify"][i] for r in recipes]
+                    row.setCurrentText(vals_j[0])
+                    set_mixed(row, len(set(vals_j)) > 1)
+            finally:
+                self.copy_loading = False
+            sync_radial()
+            watch_wrap_group()
+
+        def on_undo_redo(*_):
+            # Cancel any pending timer immediately so it never overwrites the undone state or wipes Redo!
+            self.copy_timer.stop()
+            self.copy_follow_timer.stop()
+            self.source_edit_timer.stop()
+            if not self.copy_rebuilding and not self.copy_undo_timer.isActive():
+                self.copy_undo_timer.start(0)
+
+        def sync_after_undo():
+            nonlocal source_state
+            if self.copy_rebuilding:
+                return
+            self.copy_rebuilding = True
+            try:
+                groups = selected_groups() or [g for g in self.copy_groups if cmds.objExists(g)
+                                               and cmds.attributeQuery(geometry.COPY_RECIPE, node=g, exists=True)]
+                for g in groups:
+                    if cmds.objExists(g) and cmds.attributeQuery(geometry.COPY_RECIPE, node=g, exists=True):
+                        geometry.sync_copy_group(g)
+                for uid in tuple(edited_groups):
+                    group = edit_group(uid)
+                    if group and geometry._radial_deforms(geometry.copy_recipe(group).get("radial")):
+                        try:
+                            geometry.refresh_radial_source(group)
+                            if uid == self.source_edit_group:
+                                source_state = geometry.radial_source_state(group)
+                        except (RuntimeError, ValueError) as error:
+                            self._say(str(error), failed=True)
+                load(force=True)
+            except (RuntimeError, ValueError):
+                pass
+            finally:
+                self.copy_rebuilding = False
+                if self.source_edit_group:
+                    self.source_edit_timer.start()
+
+        self.copy_undo_timer.timeout.connect(sync_after_undo)
+        self.copy_undo_cbs.extend([
+            om.MEventMessage.addEventCallback("Undo", on_undo_redo),
+            om.MEventMessage.addEventCallback("Redo", on_undo_redo),
+        ])
+
+        def rebuild():
+            groups = selected_groups()
+            if groups and groups == self.copy_groups and all(cmds.objExists(g) for g in groups):
+                if len(groups) > 1:
+                    self._run(lambda: run(groups=groups))
+                else:
+                    self._run(lambda: run(groups[0]))
+            elif groups and all(cmds.objExists(g) for g in groups):
+                load()  # selected since the last refresh: show its values before editing it
+
+        def adjust_key(key, widget=None):
+            if self.copy_loading:
+                return
+            if widget is not None:
+                set_mixed(widget, False)
+                if isinstance(widget, W.QCheckBox) and widget.isTristate():
+                    widget.setTristate(False)
+            self.copy_dirty.add(key)
+            if self.copy_dragging:
+                if not self.copy_timer.isActive():
+                    self.copy_timer.start(LIVE_DRAG_MS)
+            else:
+                self.copy_timer.start(LIVE_DELAY_MS)
+
+        copy_fields = set((linear_count, radial_count, *radial.values(), *copies, scale, seed, *move, *turn, *scatter, wrap_offset))
+
+        def drag_start(box):
+            if box not in copy_fields:
+                return
+            groups = selected_groups()
+            if groups and groups == self.copy_groups:
+                self.copy_dragging = True
+                if cmds.undoInfo(query=True, state=True):
+                    cmds.undoInfo(openChunk=True, chunkName="Hard-Surface Toolkit: Copy and transform")
+                    self.copy_drag_chunk = True
+
+        def drag_end(box):
+            if not self.copy_dragging:
+                return
+            self.copy_dragging = False
+            try:
+                if self.copy_timer.isActive():
+                    self.copy_timer.stop()
+                    rebuild()
+            finally:
+                if self.copy_drag_chunk:
+                    self.copy_drag_chunk = False
+                    cmds.undoInfo(closeChunk=True)
+
+        self.ladder_hooks = getattr(self, "ladder_hooks", [])
+        self.ladder_hooks.append((drag_start, drag_end))
+
+        def wrap_selected():
+            reject_radial_wrap()
+            picked = cmds.ls(selection=True, objectsOnly=True, long=True) or []
+            if not picked:
+                raise ValueError("Select an object (or pattern) to wrap, optionally followed by the target surface last.")
+            # 1-step Maya workflow: [object/pattern..., target_surface] -> last plain mesh becomes Surface automatically!
+            if len(picked) >= 2 and assets.shape_paths([picked[-1]]) and geometry.copy_group([picked[-1]]) is None:
+                self.copy_wrap_surface = picked[-1]
+                sync_surface_label()
+                picked = picked[:-1]
+                cmds.select(picked, replace=True)
+            groups = geometry.copy_groups(picked)
+            if groups:
+                if not self.copy_wrap_surface or not cmds.objExists(self.copy_wrap_surface):
+                    raise ValueError("Set a Surface first, or Shift-select the target surface last and click Wrap.")
+                wmode = wrap_mode.currentText()
+                if wmode == "Off":
+                    wmode = "Project"
+                    self.copy_loading = True
+                    try:
+                        wrap_mode.setCurrentText(wmode)
+                    finally:
+                        self.copy_loading = False
+                self.copy_groups = groups
+                self.copy_group = self.last_copy_group = groups[0]
+                if len(groups) > 1:
+                    self.copy_dirty.update(("wrap_surface", "wrap_mode", "wrap_offset"))
+                    return run(groups=groups)
+                return run(groups[0])
+            return run(None, single_wrap=True)
+
+        def duplicate_pattern():
+            finish_source_edit()
+            groups = selected_groups()
+            if not groups:
+                raise ValueError("Select a copy group or one of its copies.")
+            with assets.undo("Duplicate patterns"):
+                made = [geometry.duplicate_copy_group(g) for g in groups]
+                cmds.select(made, replace=True)
+            self.copy_groups = made
+            self.copy_group = self.last_copy_group = made[0]
+            watch_wrap_group()
+            if len(made) == 1:
+                return f"Duplicated pattern into {made[0].rsplit('|', 1)[-1]}. Move or Slide it anywhere independently."
+            return f"Duplicated {len(made)} patterns independently."
+
+        def bake():
+            finish_source_edit()
+            groups = selected_groups()
+            if not groups:
+                raise ValueError("Select a copy group or one of its copies.")
+            if slide_btn.isChecked():
+                slide_btn.setChecked(False)
+            release_callbacks(self.copy_wrap_cbs, {})
+            self.copy_group = None
+            self.copy_groups = []
+            with assets.undo("Bake copies"):
+                total = sum(geometry.bake_copies(g) for g in groups)
+            clear_all_mixed()
+            return f"Baked {total} copies: they are now plain unlocked objects."
+
+        def sync_surface_label(mixed=False):
+            name = self.copy_wrap_surface.rsplit("|", 1)[-1] if self.copy_wrap_surface else ""
+            set_surface_btn.setText("Surface: (Mixed)" if mixed else (f"Surface: {name}" if name else "Set Surface"))
+            has_surf = bool(self.copy_wrap_surface)
+            clear_surface_btn.setEnabled(has_surf or mixed)
+            slide_btn.setEnabled(has_surf and not mixed)
+            if (not has_surf or mixed) and slide_btn.isChecked():
+                slide_btn.setChecked(False)
+
+        def toggle_slide(on):
+            if on:
+                if not self.copy_wrap_surface or not cmds.objExists(self.copy_wrap_surface):
+                    slide_btn.setChecked(False)
+                    return
+                cmds.makeLive(self.copy_wrap_surface)
+                alive = [g for g in self.copy_groups if cmds.objExists(g)]
+                if alive:
+                    cmds.select(alive, replace=True)
+            else:
+                cmds.makeLive(none=True)
+
+        slide_btn = W.QPushButton("Slide")
+        slide_btn.setCheckable(True)
+        slide_btn.setToolTip("Make the Wrap surface Live in Maya so dragging the pattern group (W) glides locked directly on the surface.")
+        slide_btn.toggled.connect(toggle_slide)
+        self.destroyed.connect(lambda *_: slide_btn.isChecked() and cmds.makeLive(none=True))
+
+        def reject_radial_wrap():
+            groups = selected_groups()
+            if mode.currentText() == "Radial" or any(geometry.copy_recipe(g).get("radial") is not None for g in groups):
+                raise ValueError("Radial patterns cannot use Surface wrap. Choose Linear or Grid first.")
+
+        def set_surface():
+            reject_radial_wrap()
+            picked = cmds.ls(selection=True, objectsOnly=True, long=True) or []
+            picked_groups = geometry.copy_groups(picked)
+            meshes = [p for p in picked if assets.shape_paths([p]) and geometry.copy_group([p]) is None]
+            if not meshes:
+                raise ValueError("Select a target mesh surface (not inside a copy group).")
+            self.copy_wrap_surface = meshes[-1]
+            sync_surface_label()
+            surf_name = self.copy_wrap_surface.rsplit("|", 1)[-1]
+            if picked_groups:
+                if wrap_mode.currentText() == "Off":
+                    self.copy_loading = True
+                    try:
+                        wrap_mode.setCurrentText("Project")
+                    finally:
+                        self.copy_loading = False
+                self.copy_groups = picked_groups
+                self.copy_group = self.last_copy_group = picked_groups[0]
+                if len(picked_groups) > 1:
+                    self.copy_dirty.update(("wrap_surface", "wrap_mode"))
+                    run(groups=picked_groups)
+                    return f"Wrapped {len(picked_groups)} patterns onto {surf_name}."
+                run(picked_groups[0])
+                return f"Wrapped {picked_groups[0].rsplit('|', 1)[-1]} onto {surf_name}."
+            return f"Wrap surface set to {surf_name}. Select an object or pattern and click Wrap."
+
+        def clear_surface():
+            self.copy_wrap_surface = None
+            sync_surface_label()
+            self.copy_loading = True
+            try:
+                wrap_mode.setCurrentText("Off")
+            finally:
+                self.copy_loading = False
+            groups = [g for g in self.copy_groups if cmds.objExists(g)]
+            if len(groups) > 1:
+                self.copy_dirty.update(("wrap_surface", "wrap_mode"))
+                run(groups=groups)
+            elif len(groups) == 1:
+                run(groups[0])
+            else:
+                watch_wrap_group()
+            return "Cleared wrap surface."
+
+        set_surface_btn = self._button("Set Surface", set_surface,
+                                       tooltip="Use the selected mesh as the Wrap surface (if pattern(s) are also selected, wraps them right away).")
+        clear_surface_btn = self._button("Clear", clear_surface,
+                                         tooltip="Remove the Wrap surface and restore the flat pattern(s).")
+        sync_surface_label()
+
+        def sync_radial(*_):
+            active = mode.currentText() == "Radial"
+            tangent = radial["orientation"].currentText() == "Tangent"
+            for key in ("bend", "auto_fit"):
+                radial[key].setEnabled(tangent)
+            radial["gap"].setEnabled(tangent and radial["auto_fit"].isChecked())
+            radial["radius"].setEnabled(not (tangent and radial["auto_fit"].isChecked()))
+            deformed = active and (radial["twist"].value() != 0.0 or (tangent and radial["bend"].value() > 0.0))
+            if deformed:
+                instance.setChecked(False)
+            instance.setEnabled(not deformed and (active or wrap_mode.currentText() != "Deform"))
+            wrap_mode.setEnabled(not active)
+            wrap_offset.setEnabled(not active and wrap_mode.currentText() != "Off")
+
+        wrap_mode.currentTextChanged.connect(sync_radial)
+        wrap_mode.currentTextChanged.connect(lambda *_: adjust_key("wrap_mode", wrap_mode))
+
+        def sync_mode(value):
+            active = value == "Radial"
+            if active:
+                self.copy_single_wrap = False
+                if slide_btn.isChecked():
+                    slide_btn.setChecked(False)
+            wrap_card.setVisible(not active)
+            linear_count.setVisible(value == "Linear")
+            for box in copies:
+                box.setVisible(value == "Grid")
+            for row in linear_rows:
+                copy_form.setRowVisible(row, not active)
+            for row in radial_rows:
+                copy_form.setRowVisible(row, active)
+            sync_radial()
+
+        mode.currentTextChanged.connect(sync_mode)
+        mode.currentTextChanged.connect(lambda *_: adjust_key("mode", mode))
+        radial_count.valueChanged.connect(lambda *_: adjust_key("count", radial_count))
+        for key, box in radial.items():
+            signal = box.clicked if isinstance(box, W.QCheckBox) else box.currentTextChanged if isinstance(box, W.QComboBox) else box.valueChanged
+            signal.connect(lambda *_, k=key, b=box: adjust_key(("radial", k), b))
+        for key in ("orientation", "auto_fit", "bend", "twist"):
+            box = radial[key]
+            signal = box.toggled if isinstance(box, W.QCheckBox) else box.currentTextChanged if isinstance(box, W.QComboBox) else box.valueChanged
+            signal.connect(sync_radial)
+        self.copy_timer.timeout.connect(rebuild)
+        self.copy_follow_timer.timeout.connect(live_rewrap)
+        self.assets.context_changed.connect(load)
+        linear_count.valueChanged.connect(lambda *_: adjust_key("count", linear_count))
+        scale.valueChanged.connect(lambda *_: adjust_key("scale", scale))
+        seed.valueChanged.connect(lambda *_: adjust_key("seed", seed))
+        wrap_offset.valueChanged.connect(lambda *_: adjust_key("wrap_offset", wrap_offset))
+        for vec_key, boxes in (("grid", copies), ("translate", move), ("rotate", turn), ("jitter", scatter)):
+            for i, box in enumerate(boxes):
+                box.valueChanged.connect(lambda *_, k=(vec_key, i), b=box: adjust_key(k, b))
+        for key, chk in (("instance", instance), ("accumulate", accumulate), ("spread_total", spread), ("center", center)):
+            chk.clicked.connect(lambda *_, k=key, b=chk: adjust_key(k, b))
+        space.currentTextChanged.connect(lambda *_: adjust_key("space", space))
         spread.toggled.connect(lambda value: accumulate.setEnabled(not value))  # Spread always accumulates
         accumulate.setEnabled(not spread.isChecked())
         self._section(form, "Copy and transform")
-        form.addRow("Copies", self._row(count, instance, spread))
-        form.addRow("Space", space)
+        form.addRow("Mode", mode)
+        copy_form = form.form
+        copies_row = copy_form.rowCount()
+        form.addRow("Copies", self._row(linear_count, *copies))
+        form.addRow("Space", self._row(space, instance))
+        radial_rows = []
+        for label, field in (("Count", radial_count), ("Axis", radial["axis"]), ("Length", radial["length_axis"]),
+                             ("Orient", radial["orientation"]),
+                             ("Radius", self._row(radial["radius"], radial["auto_fit"])),
+                             ("Angle", radial["angle"]), ("Start", radial["start"]),
+                             ("Bend", radial["bend"]), ("Twist", radial["twist"]), ("Gap", radial["gap"])):
+            radial_rows.append(copy_form.rowCount())
+            form.addRow(label, field)
+        linear_rows = [copies_row, *range(copy_form.rowCount(), copy_form.rowCount() + 5)]
         form.addRow("Move", self._row(*move))
         form.addRow("Rotate", self._row(*turn))
         form.addRow("Scale", self._row(scale, accumulate))
+        form.addRow("Scatter", self._row(*scatter))
+        form.addRow("Seed", self._row(seed, spread, center))
         form.addRow("Pivot", pivot)
         justify = self._justify_row(form, "copyJustify", "Bounds point the copies turn and scale around.")
 
@@ -822,23 +2016,46 @@ class Toolkit(W.QWidget):
 
         bounds_only(pivot.currentText())
         pivot.currentTextChanged.connect(bounds_only)
-        for row in (pivot, *justify):
-            row.currentTextChanged.connect(adjust)
-        form.addRow("", self._button("Copy", lambda: run(), primary=True,
-                                     tooltip="Copy the selected objects; each copy applies the step once more."))
+        pivot.currentTextChanged.connect(lambda *_: adjust_key("pivot", pivot))
+        for i, row in enumerate(justify):
+            row.currentTextChanged.connect(lambda *_, k=("justify", i), r=row: adjust_key(k, r))
+        form.addRow("", self._row(
+            self._button("Copy", lambda: run(), primary=True,
+                         tooltip="Copy the selected objects into a procedural pattern group; drag any piece to move the whole pattern, "
+                                 "edit values to rebuild, or Bake to unlock as plain objects."),
+            self._button("Duplicate", duplicate_pattern,
+                         tooltip="Duplicate the selected pattern into an independent live copy with all Wrap/Scatter settings."),
+            self._button("Bake", bake, tooltip="Unlock the pattern group and keep its copies as plain objects.")))
+        source_edit_button = self._button("Edit Source", toggle_source_edit,
+                                          tooltip="Edit the original mesh and update this radial pattern live.")
+        form.addRow("", source_edit_button)
+        self._section(form, "Surface wrap")
+        wrap_card = form.frames[-1]
+        form.addRow("Wrap", self._row(wrap_mode, wrap_offset))
+        form.addRow("Surface", self._row(set_surface_btn, slide_btn, clear_surface_btn))
+        form.addRow("", self._row(
+            self._button("Wrap", wrap_selected, primary=True,
+                         tooltip="Wrap the selected mesh(es) or Copy pattern onto the chosen Surface (supports single objects and patterns)."),
+            self._button("Bake", bake, tooltip="Bake the wrapped object or pattern into plain unlocked meshes.")))
+        show_fitted_radius({})
+        sync_mode(mode.currentText())
+        load()  # sync if a pattern group is already selected on open/reload
+        sync_source_button()
 
     def _bevel_values(self):
         return self.bevel_width.value(), self.bevel_segments.value(), self.bevel_depth.value()
 
     def _sync_bevel_unit(self):
-        """Show the stored width (cm) in the current scene unit without editing a bevel."""
-        width = getattr(self, "bevel_width", None)
-        if width is None:
-            return
-        blocker = Q.QSignalBlocker(width)
-        width.setSuffix(" " + cmds.currentUnit(query=True, linear=True))
-        width.setValue(geometry.scene_units(self.settings.value("bevelWidthCm", geometry.BEVEL_WIDTH_DEFAULT_CM, type=float)))
-        del blocker
+        """Show the stored lengths (cm) in the current scene unit without editing a bevel or extrude."""
+        for name, key, fallback in (("bevel_width", "bevelWidthCm", geometry.BEVEL_WIDTH_DEFAULT_CM),
+                                    ("extrude_thickness", "extrudeThicknessCm", geometry.EXTRUDE_THICKNESS_DEFAULT_CM)):
+            box = getattr(self, name, None)
+            if box is None:
+                continue
+            blocker = Q.QSignalBlocker(box)
+            box.setSuffix(" " + cmds.currentUnit(query=True, linear=True))
+            box.setValue(geometry.scene_units(self.settings.value(key, fallback, type=float)))
+            del blocker
 
     def _check_topology(self):
         paths = self._paths()
@@ -869,19 +2086,19 @@ class Toolkit(W.QWidget):
         cmds.select(self.issue_components[row], replace=True)
         return f"Selected {self.issues.item(row, 2).text()} {self.issues.item(row, 0).text().lower()}."
 
-    def _review(self, paths):
+    def _review(self, paths, allow_fix=True):
         """Topology check before a send: (go on, status). Chosen fixes run on the source mesh first."""
         found = geometry.diagnose(paths)
         self._show_issues(found)
         if not found:
             return True, "Checked: no issues."
         lines = [f"{severity}: {issue}: {geometry.component_count(items):,}" for issue, severity, items in found]
-        fixable = [issue for issue, _, _ in found if issue in geometry.FIXABLE]
+        fixable = [issue for issue, _, _ in found if allow_fix and issue in geometry.FIXABLE]
         box = W.QMessageBox(self)
         box.setWindowTitle("Check before send")
         box.setText("\n".join(lines))
         box.setInformativeText((f"Fix will repair {', '.join(fixable).lower()} on the scene mesh (one Undo). " if fixable else "")
-                               + "Other issues need manual edits; Select shows them.")
+                               + "Select shows the affected components.")
         fix = box.addButton("Fix and Send", W.QMessageBox.ButtonRole.AcceptRole) if fixable else None
         send = box.addButton("Send as is", W.QMessageBox.ButtonRole.DestructiveRole)
         select = box.addButton("Select", W.QMessageBox.ButtonRole.ActionRole)
@@ -902,7 +2119,8 @@ class Toolkit(W.QWidget):
     def _goz_send(self, active=False):
         picked = cmds.ls(selection=True, objectsOnly=True, long=True) or []
         skipped = [n.rsplit("|", 1)[-1] for n in picked if not assets.shape_paths([n])]
-        go, checked = self._review(self._paths())
+        regular, patterns = bridge.goz_targets(self._paths())
+        go, checked = self._review([*regular, *(p for meshes in patterns.values() for p in meshes)], allow_fix=not patterns)
         if not go:
             return checked
         message = bridge.goz_send(self._paths(), active=active, **self._goz_options())
@@ -1222,6 +2440,93 @@ def _with_reset(field, tracked):
         getattr(widget, next(name for kind, name in _SIGNALS if isinstance(widget, kind))).connect(refresh)
     refresh()
     return container
+
+
+class _ModelOverlay(W.QWidget):
+    """Separate composited window over the Maya viewport."""
+
+    def __init__(self, owner, name):
+        view = omui.M3dView.active3dView()
+        pointer = view.widget()
+        if not pointer:
+            raise RuntimeError("Open a model viewport to see the preview.")
+        flags = (Q.Qt.WindowType.Tool | Q.Qt.WindowType.FramelessWindowHint
+                 | Q.Qt.WindowType.WindowTransparentForInput | Q.Qt.WindowType.WindowDoesNotAcceptFocus)
+        super().__init__(wrapInstance(int(pointer), W.QWidget), flags)
+        self.setObjectName(name)
+        self.setAttribute(Q.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Q.Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Q.Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.view = view
+        self.lines = (), ()
+        self.projected = (), ()
+        self.markers = self.projected_markers = ()
+        owner.destroyed.connect(self.deleteLater)
+
+    def positions(self, plan, percent):
+        _, pairs, edges = plan.rows
+        moved = plan.positions(percent)
+        self.lines = (tuple((plan.original[pairs[a]], plan.original[pairs[b]]) for a, b in edges),
+                      tuple((moved[a], moved[b]) for a, b in edges))
+        self.sync()
+
+    def points(self, markers):
+        self.markers = tuple(markers)
+        self.sync()
+
+    def sync(self):
+        parent = self.parentWidget()
+        if not parent.isVisible() or W.QApplication.applicationState() != Q.Qt.ApplicationState.ApplicationActive:
+            self.hide()
+            return
+        rect = Q.QRect(parent.mapToGlobal(Q.QPoint()), parent.size())
+        if self.geometry() != rect:
+            self.setGeometry(rect)
+        width, height = self.view.portWidth(), self.view.portHeight()
+        if not width or not height:
+            self.hide()
+            return
+        sx, sy = self.width() / width, self.height() / height
+
+        def project(point):
+            x, y, visible = self.view.worldToView(point)
+            return Q.QPointF(x * sx, (height - y - 1) * sy) if visible else None
+
+        lines = tuple(tuple(Q.QLineF(a, b) for start, end in segments
+                            if (a := project(start)) is not None and (b := project(end)) is not None)
+                      for segments in self.lines)
+        markers = tuple(pos for point in self.markers if (pos := project(point)) is not None)
+        if lines != self.projected or markers != self.projected_markers:
+            self.projected = lines
+            self.projected_markers = markers
+            self.update()
+        if self.isHidden():
+            self.show()
+            self.raise_()
+
+    def paintEvent(self, event):
+        painter = G.QPainter(self)
+        self.paint_frame(painter, event.rect())
+
+    def paint_frame(self, painter, rect):
+        painter.setCompositionMode(G.QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(rect, Q.Qt.GlobalColor.transparent)
+        painter.setCompositionMode(G.QPainter.CompositionMode.CompositionMode_SourceOver)
+        painter.setRenderHint(G.QPainter.RenderHint.Antialiasing)
+        for lines, color, style in zip(self.projected, (COLORS["primary_text"], COLORS["axis_z"]),
+                                       (Q.Qt.PenStyle.DashLine, Q.Qt.PenStyle.SolidLine), strict=True):
+            if lines:
+                painter.setPen(G.QPen(G.QColor(COLORS["line"]), STRIP_HALO, style))
+                painter.drawLines(lines)
+                painter.setPen(G.QPen(G.QColor(color), STRIP_STROKE, style))
+                painter.drawLines(lines)
+        if self.projected_markers:
+            for color, width in (("line", STRIP_HALO * 2), ("axis_z", STRIP_HALO)):
+                pen = G.QPen(G.QColor(COLORS[color]))
+                pen.setWidth(width)
+                pen.setCapStyle(Q.Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                painter.drawPoints(self.projected_markers)
 
 
 class _Cards(W.QWidget):

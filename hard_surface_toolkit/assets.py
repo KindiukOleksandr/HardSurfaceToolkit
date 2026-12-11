@@ -11,6 +11,7 @@ from maya.api import OpenMaya as om
 
 ROLES = ("SRC", "HP", "LP", "CAGE")
 ROLE_ATTR = "hstRole"
+UPDATED_INFO_KEY = "hstUpdated"
 ANGLE_AREA_WEIGHTED = 3
 ANGLE_RANGE = (0.0, 180.0)  # degrees: edge smoothing angle and normal tolerance
 EDGE_ANGLE_DEFAULT = 60.0
@@ -80,7 +81,8 @@ def selection_context():
             else:
                 for kind, label in COMPONENT_LABELS:
                     if component.hasFn(kind):
-                        counts[label] += om.MFnSingleIndexedComponent(component).elementCount
+                        indexed = om.MFnSingleIndexedComponent(component)
+                        counts[label] += indexed.getCompleteData() or indexed.elementCount
         items.next()
     return objects, counts
 
@@ -109,10 +111,64 @@ class Asset:
     role: str
     basic: tuple = field(default_factory=lambda: (None,) * 4)
     detail: tuple = field(default_factory=lambda: (None,) * 4)
+    updated: float | None = None
 
     @property
     def cells(self):
         return (self.name, self.role, *self.basic, *self.detail)
+
+    def metric(self, index):
+        return self.basic[index] if index < len(self.basic) else self.detail[index - len(self.basic)]
+
+
+def node_uuids(paths):
+    """Return {dag_path: maya_uuid} for existing paths using one Maya query when possible."""
+    unique = list(dict.fromkeys(paths))
+    if not unique:
+        return {}
+    try:
+        uuids = cmds.ls(unique, uuid=True) or []
+        if len(uuids) == len(unique):
+            return dict(zip(unique, uuids))
+    except RuntimeError:
+        pass
+    result = {}
+    for path in unique:
+        if cmds.objExists(path):
+            found = cmds.ls(path, uuid=True) or []
+            if found:
+                result[path] = found[0]
+    return result
+
+
+def load_updated_times():
+    """Read {maya_uuid: unix_timestamp} stored in Maya scene fileInfo."""
+    raw = cmds.fileInfo(UPDATED_INFO_KEY, query=True)
+    if not raw:
+        return {}
+    text = raw[0] if isinstance(raw, (list, tuple)) else str(raw)
+    result = {}
+    for item in text.split(";"):
+        if "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        try:
+            stamp = float(value)
+        except ValueError:
+            continue
+        if key and stamp > 0:
+            result[key] = stamp
+    return result
+
+
+def save_updated_times(by_uuid):
+    """Persist {maya_uuid: unix_timestamp} into Maya scene fileInfo without touching nodes or Undo."""
+    entries = [f"{key}={float(value):.3f}" for key, value in by_uuid.items()
+               if key and isinstance(value, (int, float)) and value > 0]
+    if entries:
+        cmds.fileInfo(UPDATED_INFO_KEY, ";".join(entries))
+    elif cmds.fileInfo(UPDATED_INFO_KEY, query=True):
+        cmds.fileInfo(rm=UPDATED_INFO_KEY)
 
 
 def basic(path):
@@ -193,15 +249,21 @@ def components(path, kind, indices):
 
 
 @contextmanager
-def kept_selection():
+def kept_selection(*, preserve_mode=False):
     """Restore the selection after Maya component commands (polySoftEdge, polyNormal, polySmooth) add to it,
     so the next action still sees only what the user picked."""
     saved = cmds.ls(selection=True, long=True) or []
+    mode = om.MGlobal.selectionMode() if preserve_mode else None
+    mask = om.MGlobal.componentSelectionMask() if preserve_mode else None
     try:
         yield
     finally:
         alive = cmds.ls(saved, long=True) or []
         cmds.select(alive, replace=True) if alive else cmds.select(clear=True)
+        if preserve_mode:
+            if om.MGlobal.selectionMode() != mode:
+                om.MGlobal.setSelectionMode(mode)
+            om.MGlobal.setComponentSelectionMask(mask)
 
 
 @contextmanager

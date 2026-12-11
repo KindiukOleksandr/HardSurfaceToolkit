@@ -23,11 +23,11 @@ FIELD_RADIUS = 10      # tables and lists
 INDICATOR = 16         # checkbox box
 VECTOR_FIELD = 64      # minimum width of one XYZ spin box
 RESET = 20             # width of the reset-to-default arrow at a row end
-LADDER_ROW = 24        # height of one value ladder step; vertical drag of this much picks the next step
+LADDER_ROW = 32        # height of one value ladder cell: step over its value in the secondary size
 LADDER_PX = 8          # horizontal drag per ladder step change of the value
 LADDER_STEPS = (100, 10, 1, 0.1, 0.01, 0.001)
-LADDER_PAD = 12         # horizontal text inset of a ladder step
-LADDER_VALUE_PAD = 12   # extra room right of the ladder value (owner: value sat on the edge)
+LADDER_VALUE_ROOM = "00"  # spare digits the ladder width keeps beyond the starting value
+LADDER_PAD = 6          # horizontal text inset of a ladder cell
 TAB_INSET = 3          # track color ring around the selected tab thumb
 TAB_HEIGHT = 34        # tab bar pill height, taller than controls so the page switch reads as primary navigation
 TAB_PILL = TAB_HEIGHT // 2
@@ -35,6 +35,8 @@ TAB_PAD = 5            # tab label side inset; six tabs fit the 360 px dock
 TOOL_ICON = 32         # Tools tab icon size (Maya shelf size)
 TOOL_ICON_RANGE = (20, 64)
 ROW_HEIGHT = 26
+STRIP_STROKE = 2
+STRIP_HALO = 4
 MIN_WIDTH = 360
 DOCK_WIDTH = 720
 DOCK_HEIGHT = 520
@@ -42,11 +44,21 @@ CARD_COLUMN_MIN = 400   # dock width per card column; wider docks flow cards int
 CARD_MAX_WIDTH = 560    # one card column never grows past this; extra width centers the grid
 CARD_COLUMNS_MAX = 4
 PAGE_MAX_WIDTH = 1600   # card grid width cap on large screens; the rest centers it
-STATUS_STRETCH = 3   # last action : selection context width ratio in the status row
-CONTEXT_STRETCH = 2
 COLUMN_MIN = 48
 ISSUE_ROWS = 7     # topology table fits every issue kind without scrolling
-COLUMN_WIDTHS = (164, 54, 56, 56, 56, 56, 74, 82, 82, 118)
+COLUMN_WIDTHS = {
+    "asset": 116,
+    "role": 48,
+    "verts": 50,
+    "edges": 56,
+    "faces": 56,
+    "tris": 48,
+    "updated": 70,
+    "uv_shells": 74,
+    "hard_edges": 82,
+    "soft_edges": 82,
+    "locked_corners": 118,
+}
 
 # Maya 2026's own Qt palette (read live from QApplication.palette(), decided 2026-12-07 on owner request): Window
 # canvas, Midlight cards, Base fields, Button controls, Dark lines, Highlight blue for selection, focus and the
@@ -164,7 +176,13 @@ def stylesheet():
     QLineEdit, QSpinBox, QDoubleSpinBox, QFrame#hstCard QLineEdit, QFrame#hstCard QSpinBox,
     QFrame#hstCard QDoubleSpinBox {{ background: {c['field']}; }}
     QComboBox, QSpinBox, QDoubleSpinBox {{ padding-right: {GAP * 3}px; }}
-    QDoubleSpinBox#hstVector {{ padding: 0 {GAP}px; }}
+    QSpinBox#hstVector, QDoubleSpinBox#hstVector {{ padding: 0 {GAP}px; }}
+    QSlider#hstStripReduction::groove:horizontal {{ height: {GAP}px; background: {c['field']}; border-radius: {GAP // 2}px; }}
+    QSlider#hstStripReduction::sub-page:horizontal {{ background: {c['accent']}; border-radius: {GAP // 2}px; }}
+    QSlider#hstStripReduction::handle:horizontal {{ background: {c['text']}; border: 1px solid {c['line']};
+        width: {INDICATOR}px; margin: -{(INDICATOR - GAP) // 2}px 0; border-radius: {INDICATOR // 2}px; }}
+    QSlider#hstStripReduction::handle:horizontal:hover, QSlider#hstStripReduction::handle:horizontal:focus {{
+        border-color: {c['accent']}; }}
     QFrame#hstCard QFrame#hstSegment {{ background: {c['control']}; border-radius: {PILL}px; }}
     QFrame#hstCard QFrame#hstSegment QPushButton {{ min-height: {CONTROL - 2 * TAB_INSET}px; padding: 0 {GAP}px;
         background: transparent; color: {c['text']}; border: 1px solid transparent; border-radius: {PILL - TAB_INSET}px; }}
@@ -174,11 +192,11 @@ def stylesheet():
     QFrame#hstCard QFrame#hstSegment QPushButton[iconOnly="true"] {{ padding: 0; min-height: {TARGET - 2}px; }}
     QFrame#hstCard QFrame#hstSegment QPushButton:focus {{ border-color: {c['accent']}; }}
     QFrame#hstCard QFrame#hstSegment QPushButton[axis="X"]:checked {{ background: {c['axis_x']}; color: {c['axis_text']}; }}
-    QDoubleSpinBox#hstVector[axis="X"] {{ color: {c['axis_x']}; }}
+    QSpinBox#hstVector[axis="X"], QDoubleSpinBox#hstVector[axis="X"] {{ color: {c['axis_x']}; }}
     QFrame#hstCard QFrame#hstSegment QPushButton[axis="Y"]:checked {{ background: {c['axis_y']}; color: {c['axis_text']}; }}
-    QDoubleSpinBox#hstVector[axis="Y"] {{ color: {c['axis_y']}; }}
+    QSpinBox#hstVector[axis="Y"], QDoubleSpinBox#hstVector[axis="Y"] {{ color: {c['axis_y']}; }}
     QFrame#hstCard QFrame#hstSegment QPushButton[axis="Z"]:checked {{ background: {c['axis_z']}; color: {c['axis_text']}; }}
-    QDoubleSpinBox#hstVector[axis="Z"] {{ color: {c['axis_z']}; }}
+    QSpinBox#hstVector[axis="Z"], QDoubleSpinBox#hstVector[axis="Z"] {{ color: {c['axis_z']}; }}
     QFrame#hstCard QFrame#hstSegment QPushButton:disabled {{ color: {c['disabled']}; }}
     QFrame#hstCard QFrame#hstSegment QPushButton:checked:disabled {{ background: {c['hover']}; color: {c['muted']}; }}
     QToolButton#hstReset {{ border: 0; background: transparent; border-radius: {RESET // 2}px; }}
@@ -223,6 +241,9 @@ def stylesheet():
         background: {c['field']}; border: 1px solid {c['line']}; }}
     QCheckBox::indicator:hover {{ border-color: {c['muted']}; }}
     QCheckBox::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; }}
+    QCheckBox::indicator:indeterminate {{ background: {c['warning']}; border-color: {c['warning']}; }}
+    QSpinBox[mixed="true"], QDoubleSpinBox[mixed="true"], QComboBox[mixed="true"],
+    QFrame#hstCard QFrame#hstSegment[mixed="true"] {{ border: 1px solid {c['warning']}; }}
     QCheckBox::indicator:checked:hover {{ background: {c['primary_hover']}; border-color: {c['primary_hover']}; }}
     QCheckBox:disabled {{ color: {c['disabled']}; }}
     QCheckBox::indicator:disabled {{ background: {c['surface']}; border-color: {c['surface']}; }}
@@ -273,11 +294,13 @@ def stylesheet():
         min-height: {HEADER}px; padding: 0 {SMALL_GAP}px 0 0; border-radius: {GAP}px; }}
     QToolButton#hstSection:hover {{ color: {c['accent']}; }}
     QToolButton#hstSection:focus {{ color: {c['accent']}; }}
-    QLabel#hstSecondary, QLineEdit#hstStatus, QLabel#hstContext {{
+    QLabel#hstSecondary {{
         color: {c['muted']}; font-size: {SECONDARY_PX}px;
     }}
-    QLineEdit#hstStatus {{ background: {c['canvas']}; border: 0; border-radius: 0; padding: 0 {GAP + SMALL_GAP}px; }}
-    QLabel#hstContext {{ background: {c['canvas']}; padding: 0 {GAP + SMALL_GAP}px; min-height: {CONTROL}px; }}
+    QLineEdit#hstStatus, QLabel#hstContext {{ font-size: {BODY_PX}px; }}
+    QLineEdit#hstStatus {{ background: {c['canvas']}; border: 0; border-radius: 0;
+        padding: 0 {GAP + SMALL_GAP}px; min-height: {TARGET}px; }}
+    QLabel#hstContext {{ background: {c['canvas']}; padding: 0 {GAP + SMALL_GAP}px; min-height: {TARGET}px; }}
     QLineEdit#hstStatus[failed="true"] {{ color: {c['error']}; }}
     QPushButton#hstResult {{ font-weight: 600; text-align: left; }}
     QPushButton#hstResult QLabel {{ color: {c['text']}; font-weight: 600; background: transparent; min-height: 0; }}

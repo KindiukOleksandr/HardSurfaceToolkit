@@ -13,6 +13,7 @@ from maya import OpenMayaUI as omui
 from shiboken6 import getCppPointer
 from PySide6 import QtCore as Q, QtGui as G, QtWidgets as W
 
+from . import geometry
 from .theme import COLORS, GAP, PAGE_PAD, TOOL_ICON, TOOL_ICON_RANGE
 
 FIRST_SHELF = "Custom"                     # imported on the first run
@@ -56,11 +57,40 @@ def button_entry(button):
     return {key: cmds.shelfButton(button, query=True, **{flag: True}) or "" for key, flag in _FIELDS.items()}
 
 
+_BAKE_TOOLS = ("combine", "polyunite", "boolean", "polycboolop", "polyboolop")
+
+
+def _bake_selected_patterns():
+    """Auto-bake any selected live Copy/Wrap groups before Combine/Boolean so hidden Deform templates are
+    removed and only the visible deformed/wrapped meshes are merged."""
+    picked = cmds.ls(selection=True, objectsOnly=True, long=True) or []
+    groups = list(dict.fromkeys(g for p in picked for g in (geometry.copy_group([p]),) if g))
+    if not groups:
+        return
+    final = []
+    for p in picked:
+        g = geometry.copy_group([p])
+        if g is None:
+            final.append(p)
+        elif g in groups:
+            groups.remove(g)
+            geometry.bake_copies(g)
+            if cmds.objExists(g):
+                final.extend(cmds.listRelatives(g, children=True, fullPath=True, type="transform") or [])
+            else:
+                final.extend(cmds.ls(selection=True, long=True) or [])
+    if final:
+        cmds.select(list(dict.fromkeys(final)), replace=True)
+
+
 def run(entry, double=False):
     """Runs a copied button like the shelf: MEL through mel.eval, Python in Maya's __main__ namespace."""
     code = entry.get("double" if double else "command") or ""
     if not code:
         return None
+    tag = f"{entry.get('label') or ''} {code}".casefold()
+    if any(token in tag for token in _BAKE_TOOLS):
+        _bake_selected_patterns()
     if entry.get("source") == "python":
         exec(compile(code, entry.get("label") or "shelf button", "exec"), __main__.__dict__)
     else:

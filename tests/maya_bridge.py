@@ -11,7 +11,7 @@ from maya import cmds, mel
 import maya.api.OpenMaya as om
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from hard_surface_toolkit import bridge
+from hard_surface_toolkit import assets, bridge, geometry
 
 
 def run():
@@ -157,6 +157,29 @@ def run_goz():
         (root / "GoZBrush" / "GoZ_ProjectPath.txt").write_text(str(root / "Project"))
         (root / "GoZBrush" / "GoZ_Config.txt").write_text('PATH = "x"\nIMPORT_AS_SUBTOOL\t=\tFALSE\n')
         bridge.GOZ_ROOT = root
+        cmds.file(new=True, force=True)  # gozMaya alone drops the closing edge of creased triangles
+        tri = cmds.polyPlane(name="Tri", subdivisionsX=1, subdivisionsY=1, constructionHistory=False)[0]
+        cmds.polyTriangulate(tri, constructionHistory=False)
+        cmds.polyCrease(tri + ".e[0:4]", value=10)
+        bridge.goz_send([cmds.listRelatives(tri, shapes=True, fullPath=True)[0]], launch=False)
+        data = (root / "Project" / "hst_Tri.GoZ").read_bytes()
+        offset = bridge._goz_chunks(data)[0][bridge.GOZ_CREASES][0]
+        assert list(data[offset + 16:offset + 18]) == [0b1010101] * 2, "closing triangle edges must stay creased"
+        painted = cmds.polyCube(name="SparsePaint", constructionHistory=False)[0]
+        painted_shape, = cmds.listRelatives(painted, shapes=True, fullPath=True)
+        mesh = bridge._mesh_fn(painted_shape)
+        color_set = "Polypaint"
+        cmds.polyColorSet(painted_shape, create=True, colorSet=color_set, representation="RGBA")
+        cmds.polyColorSet(painted_shape, currentColorSet=True, colorSet=color_set)
+        mesh.setVertexColor(om.MColor((1, 1, 0, 1)), 0)
+        before = [tuple(color) for color in mesh.getVertexColors(color_set)]
+        bridge.goz_send([painted_shape], launch=False)
+        exported = (root / "Project" / "hst_SparsePaint.GoZ").read_bytes()
+        start, size = bridge._goz_chunks(exported)[0][bridge.GOZ_POLYPAINT]
+        colors = [exported[i:i + 3] for i in range(start + 16, start + size, 4)]
+        assert colors[0][0] < 5 and min(colors[0][1:]) >= 250, colors
+        assert len(colors) == 8 and all(min(color) >= 250 for color in colors[1:]), colors
+        assert [tuple(color) for color in mesh.getVertexColors(color_set)] == before
         for unit in ("cm", "mm"):
             cmds.file(new=True, force=True)
             cmds.currentUnit(linear=unit)
@@ -279,7 +302,52 @@ def run_goz():
         assert "updated Mir" in bridge.goz_receive()
         assert cmds.polyEvaluate(mir, face=True) == faces and _hard_edges(mir) == hard
         assert abs(_volume(mir) - _volume(cmds.listRelatives(cmds.polyCylinder(subdivisionsAxis=8)[0], shapes=True)[0]) * -2) < 1e-6
-    print("HST_GOZ_PASS: mirrored + n-gon round trip, merge/triangulate options, in place (cm, mm), hard edges and per-face materials kept, early Receive blocked, "
+        cmds.file(new=True, force=True)
+        cmds.currentUnit(linear="cm")
+        blade = cmds.polyCube(name="Blade", width=8, height=0.1, depth=0.3, subdivisionsX=6)[0]
+        cmds.polyCrease(blade + ".e[0]", value=5)
+        group = geometry.copy_transform(assets.shape_paths([blade]), count=5, radial=dict(axis="X", twist=30, radius=1))
+        hidden, *visible = geometry.group_copies(group)
+        cmds.hide(hidden)
+        picked = assets.shape_paths([visible[0]])
+        def point_bounds(paths):
+            box = om.MBoundingBox()
+            for path in paths:
+                for point in bridge._mesh_fn(path).getPoints(om.MSpace.kWorld):
+                    box.expand(point)
+            return list(box.min)[:3] + list(box.max)[:3]
+
+        cmds.select(group)
+        recipe = geometry.copy_recipe(group)
+        before = set(cmds.ls(long=True))
+        count = sum(cmds.polyEvaluate(node, vertex=True) for node in visible)
+        expected_bounds = point_bounds(assets.shape_paths(visible))
+        bridge.goz_send(picked, launch=False)
+        assert cmds.ls(selection=True, long=True) == [group] and set(cmds.ls(long=True)) == before
+        listing = root / "GoZBrush" / "GoZ_ObjectList.txt"
+        key = "hst_Blade_copies_sculpt"
+        assert [Path(row).name for row in listing.read_text().splitlines()] == [key]
+        entry = bridge._goz_map(root / "Project")[key]
+        assert entry["kind"] == "pattern" and entry["uuid"] == geometry._uuid(group)
+        group = cmds.rename(group, "Fan")
+        parent = cmds.group(empty=True, name="Housing")
+        cmds.rotate(15, 30, 10, parent)
+        group = cmds.ls(cmds.parent(group, parent)[0], long=True)[0]
+        bridge.goz_send(assets.shape_paths([group]), launch=False)
+        assert [Path(row).name for row in listing.read_text().splitlines()] == [key]
+        _returned(root, key)
+        assert "new Blade_copies_sculpt" in bridge.goz_receive()
+        result = "|Housing|Blade_copies_sculpt"
+        assert cmds.polyEvaluate(result, vertex=True) == count and cmds.polyEvaluate(result, shell=True) == 5
+        actual_bounds = point_bounds(assets.shape_paths([result]))
+        assert max(abs(a - b) for a, b in zip(actual_bounds, expected_bounds)) < 0.001, (actual_bounds, expected_bounds)
+        assert geometry.copy_recipe(group) == recipe and len(geometry.group_copies(group)) == 6
+        assert len(bridge._mesh_fn(assets.shape_paths([result])[0]).getCreaseEdges()[0]) == 5
+        cmds.undo()
+        assert not cmds.objExists(result) and geometry.copy_recipe(group) == recipe
+        cmds.redo()
+        assert cmds.objExists(result)
+    print("HST_GOZ_PASS: combined live pattern and sibling return, mirrored + n-gon round trip, merge/triangulate options, in place (cm, mm), hard edges and per-face materials kept, early Receive blocked, "
           "topology change, rename/regroup, batch undo, face piece")
 
 
