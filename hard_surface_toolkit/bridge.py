@@ -322,7 +322,7 @@ GOZ_MESH_PREFIX = "GoZMesh_"
 PIECE_SUFFIX = "_piece"
 MERGE_DISTANCE_CM = .001
 GOZ_LEFTOVERS = ("shadingEngine", "lambert", "blinn", "phong", "materialInfo", "objectSet")
-# Fast path: HST receiver in an open ZBrush (zbrush_plugin/hst_goz_receiver.py) finds each subtool by name instead of
+# Fast path: HST Bridge plugin in an open ZBrush (zbrush_plugin/hst_bridge.py) finds each subtool by name instead of
 # GoZ visiting every subtool (87 subtools: GoZ ~27 s, receiver ~30 ms, 2026-12-11). Posted ALT+J reaches ZBrush
 # without focus; ALT+J matches the receiver's HOTKEY.
 ZB_PLUGIN_DIR = Path(__file__).resolve().parent / "zbrush_plugin"
@@ -330,6 +330,8 @@ ZB_WINDOW_CLASS = "ZBrush"
 ZB_RECEIVER_VK = 0x4A
 ZB_REQUEST, ZB_ACK = "hst_zb_request.json", "hst_zb_ack.json"
 ZB_ACK_TIMEOUT_S = 2.0
+ZB_ACCEPTED = ("received", "done")
+ZB_PLUGIN_VAR = "ZBRUSH_PLUGIN_PATH"
 
 
 def _goz_project():
@@ -425,10 +427,10 @@ def _goz_launch(project, names, launch, ngons=0):
     (GOZ_ROOT / "GoZBrush" / "GoZ_Application.txt").write_text("Maya", encoding="utf-8")
     _goz_append_subtools()
     goz_listen()
-    status = "Sent to ZBrush: "
+    status = "Sent to ZBrush through GoZ: "
     if launch:
-        if _zbrush_receive(project, objects):
-            status = "ZBrush is importing: "
+        if _zbrush_receive(project, objects) in ZB_ACCEPTED:
+            status = "HST > ZBrush importing: "
         else:
             subprocess.Popen([str(GOZ_ROOT / "GoZBrush" / "GoZBrushFromApp.exe")], cwd=str(GOZ_ROOT / "GoZBrush"))
     note = f"; {ngons} n-gons split into quads/tris" if ngons else ""
@@ -446,11 +448,16 @@ def _post_alt_key(window, vk):
         post(window, message, wparam, lparam)
 
 
+def _zbrush_window():
+    return ctypes.windll.user32.FindWindowW(ZB_WINDOW_CLASS, None)
+
+
 def _zbrush_receive(project, objects):
-    """Hand the sent meshes to the HST receiver in an open ZBrush. False: no receiver answered, use GoZ."""
-    window = ctypes.windll.user32.FindWindowW(ZB_WINDOW_CLASS, None)
+    """Hand the sent meshes to the HST Bridge plugin in an open ZBrush. Returns its answer state
+    ("received", "done", "no_tool") or None when ZBrush is closed or did not answer: then use GoZ."""
+    window = _zbrush_window()
     if not window:
-        return False
+        return None
     request_id, ack = uuid.uuid4().hex, project / ZB_ACK
     ack.unlink(missing_ok=True)
     _atomic(project / ZB_REQUEST, {"id": request_id, "objects": objects})
@@ -462,27 +469,50 @@ def _zbrush_receive(project, objects):
         except (OSError, ValueError):
             answer = {}
         if answer.get("id") == request_id:
-            return answer.get("state") in ("received", "done")
+            return answer.get("state")
         time.sleep(.05)
     (project / ZB_REQUEST).unlink(missing_ok=True)  # A late hotkey then finds no request and imports nothing.
-    return False
+    return None
+
+
+def _zbrush_plugin_paths():
+    """ZBrush startup plugin folders from the user environment (the Maya process may hold a stale copy)."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            return [p for p in winreg.QueryValueEx(key, ZB_PLUGIN_VAR)[0].split(os.pathsep) if p]
+    except FileNotFoundError:
+        return []
+
+
+def _zbrush_plugin_installed():
+    return any(os.path.normcase(p) == os.path.normcase(str(ZB_PLUGIN_DIR)) for p in _zbrush_plugin_paths())
 
 
 def zbrush_plugin_install():
-    """Point ZBrush's startup plugin path (user environment) at the HST receiver. ZBrush picks it up on next start."""
+    """Point ZBrush's startup plugin path (user environment) at the HST Bridge plugin. ZBrush loads it on next start."""
     import winreg
-    folder = str(ZB_PLUGIN_DIR)
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
-        try:
-            current = winreg.QueryValueEx(key, "ZBRUSH_PLUGIN_PATH")[0]
-        except FileNotFoundError:
-            current = ""
-        paths = [p for p in current.split(os.pathsep) if p]
-        if any(os.path.normcase(p) == os.path.normcase(folder) for p in paths):
-            return False
-        winreg.SetValueEx(key, "ZBRUSH_PLUGIN_PATH", 0, winreg.REG_EXPAND_SZ, os.pathsep.join(paths + [folder]))
+    if _zbrush_plugin_installed():
+        return "HST Bridge is already installed for ZBrush. Restart ZBrush if Zplugin > HST Bridge is missing."
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, ZB_PLUGIN_VAR, 0, winreg.REG_EXPAND_SZ,
+                          os.pathsep.join(_zbrush_plugin_paths() + [str(ZB_PLUGIN_DIR)]))
     ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 2, 1000, None)
-    return True
+    return "HST Bridge installed for ZBrush. Restart ZBrush to load Zplugin > HST Bridge."
+
+
+def zbrush_status(check=False):
+    """One line for the Bridge panel. check: ask the plugin in an open ZBrush to answer (no mesh is sent)."""
+    if not _zbrush_plugin_installed():
+        return "Not installed: click Install, then restart ZBrush"
+    if not _zbrush_window():
+        return "Installed; ZBrush is closed"
+    if not check:
+        return "Installed; ZBrush is open"
+    state = _zbrush_receive(_goz_project(), [])
+    if state == "no_tool":
+        return "Connected; open a PolyMesh tool in ZBrush"
+    return "Connected" if state in ZB_ACCEPTED else "No answer: restart ZBrush once to load HST Bridge"
 
 
 def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, triangulate=False):

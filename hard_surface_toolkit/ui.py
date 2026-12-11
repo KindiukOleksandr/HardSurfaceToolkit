@@ -939,6 +939,19 @@ class Toolkit(W.QWidget):
         form.addRow("", self.goz_checks["triangulate"])
         form.addRow("Return", self._button("Receive", bridge.goz_receive,
                          tooltip="Import what ZBrush returned, if the automatic update did not run."))
+        zbrush_state = W.QLabel(bridge.zbrush_status())
+
+        def zbrush_report(text):
+            zbrush_state.setText(text)
+            return "ZBrush: " + text
+
+        form.addRow("ZBrush", zbrush_state)
+        form.addRow("", self._row(
+            self._button("Check", lambda: zbrush_report(bridge.zbrush_status(check=True)),
+                         tooltip="Ask HST Bridge in the open ZBrush to answer. Nothing is sent."),
+            self._button("Install", lambda: zbrush_report(bridge.zbrush_plugin_install()),
+                         tooltip="Add HST Bridge to ZBrush (Zplugin > HST Bridge): fast Receive by subtool name and "
+                                 "Send to Maya. Takes effect after ZBrush restarts.")))
         self._section(form, "FBX / OBJ exchange")
         role = self._combo(assets.ROLES, "bridgeRole")
         file_format = self._combo(("FBX", "OBJ"), "bridgeFormat")
