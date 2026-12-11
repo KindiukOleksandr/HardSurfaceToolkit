@@ -28,7 +28,9 @@ def setup():
             loaded = sys.modules.get(f"{prefix}.{name}")
             if loaded is not None:
                 reload(loaded)
+    from hard_surface_toolkit.bridge import zbrush_plugin_install
     from hard_surface_toolkit.dock import install_shelf
+    zbrush_plugin_install()
     return install_shelf()
 
 

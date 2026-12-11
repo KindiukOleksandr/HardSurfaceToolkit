@@ -1,11 +1,13 @@
 """ZBrush exchange: versioned manual packages and live GoZ round trips."""
 from contextlib import contextmanager
+import ctypes
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import uuid
 
 from maya import cmds, mel
@@ -320,6 +322,14 @@ GOZ_MESH_PREFIX = "GoZMesh_"
 PIECE_SUFFIX = "_piece"
 MERGE_DISTANCE_CM = .001
 GOZ_LEFTOVERS = ("shadingEngine", "lambert", "blinn", "phong", "materialInfo", "objectSet")
+# Fast path: HST receiver in an open ZBrush (zbrush_plugin/hst_goz_receiver.py) finds each subtool by name instead of
+# GoZ visiting every subtool (87 subtools: GoZ ~27 s, receiver ~30 ms, 2026-12-11). Posted ALT+J reaches ZBrush
+# without focus; ALT+J matches the receiver's HOTKEY.
+ZB_PLUGIN_DIR = Path(__file__).resolve().parent / "zbrush_plugin"
+ZB_WINDOW_CLASS = "ZBrush"
+ZB_RECEIVER_VK = 0x4A
+ZB_REQUEST, ZB_ACK = "hst_zb_request.json", "hst_zb_ack.json"
+ZB_ACK_TIMEOUT_S = 2.0
 
 
 def _goz_project():
@@ -415,10 +425,64 @@ def _goz_launch(project, names, launch, ngons=0):
     (GOZ_ROOT / "GoZBrush" / "GoZ_Application.txt").write_text("Maya", encoding="utf-8")
     _goz_append_subtools()
     goz_listen()
+    status = "Sent to ZBrush: "
     if launch:
-        subprocess.Popen([str(GOZ_ROOT / "GoZBrush" / "GoZBrushFromApp.exe")], cwd=str(GOZ_ROOT / "GoZBrush"))
-    note = "; {} n-gons split into quads/tris (ZBrush has no n-gons, restored on return if topology is kept)".format(ngons) if ngons else ""
-    return "Sent to ZBrush: " + ", ".join(names) + note
+        if _zbrush_receive(project, objects):
+            status = "ZBrush is importing: "
+        else:
+            subprocess.Popen([str(GOZ_ROOT / "GoZBrush" / "GoZBrushFromApp.exe")], cwd=str(GOZ_ROOT / "GoZBrush"))
+    note = f"; {ngons} n-gons split into quads/tris" if ngons else ""
+    if ngons and restore_ngons:
+        note += " (restored on return if topology is kept)"
+    return status + ", ".join(names) + note
+
+
+def _post_alt_key(window, vk):
+    """ALT+key as ZBrush reads it from its message queue: posted, so ZBrush needs no focus."""
+    post = ctypes.windll.user32.PostMessageW
+    char = ord(chr(vk).lower())
+    for message, wparam, lparam in ((0x104, 0x12, 0x20380001), (0x104, vk, 0x20250001), (0x106, char, 0x20250001),
+                                    (0x105, vk, 0xE0250001), (0x101, 0x12, 0xC0380001)):
+        post(window, message, wparam, lparam)
+
+
+def _zbrush_receive(project, objects):
+    """Hand the sent meshes to the HST receiver in an open ZBrush. False: no receiver answered, use GoZ."""
+    window = ctypes.windll.user32.FindWindowW(ZB_WINDOW_CLASS, None)
+    if not window:
+        return False
+    request_id, ack = uuid.uuid4().hex, project / ZB_ACK
+    ack.unlink(missing_ok=True)
+    _atomic(project / ZB_REQUEST, {"id": request_id, "objects": objects})
+    _post_alt_key(window, ZB_RECEIVER_VK)
+    deadline = time.monotonic() + ZB_ACK_TIMEOUT_S
+    while time.monotonic() < deadline:
+        try:
+            answer = json.loads(ack.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            answer = {}
+        if answer.get("id") == request_id:
+            return answer.get("state") in ("received", "done")
+        time.sleep(.05)
+    (project / ZB_REQUEST).unlink(missing_ok=True)  # A late hotkey then finds no request and imports nothing.
+    return False
+
+
+def zbrush_plugin_install():
+    """Point ZBrush's startup plugin path (user environment) at the HST receiver. ZBrush picks it up on next start."""
+    import winreg
+    folder = str(ZB_PLUGIN_DIR)
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+        try:
+            current = winreg.QueryValueEx(key, "ZBRUSH_PLUGIN_PATH")[0]
+        except FileNotFoundError:
+            current = ""
+        paths = [p for p in current.split(os.pathsep) if p]
+        if any(os.path.normcase(p) == os.path.normcase(folder) for p in paths):
+            return False
+        winreg.SetValueEx(key, "ZBRUSH_PLUGIN_PATH", 0, winreg.REG_EXPAND_SZ, os.pathsep.join(paths + [folder]))
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 2, 1000, None)
+    return True
 
 
 def _goz_export(shape, name, project, faces=None, fresh=True, merge=False, triangulate=False):
