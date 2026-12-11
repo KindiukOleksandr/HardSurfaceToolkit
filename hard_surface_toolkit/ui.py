@@ -2134,33 +2134,15 @@ class Toolkit(W.QWidget):
         page, form = self._form()
         if (bridge.GOZ_ROOT / "GoZBrush").is_dir():
             bridge.goz_listen()
-        self._section(form, "GoZ")
+        self._section(form, "ZBrush")
         bridge.zbrush_plugin_install()  # Idempotent: a fresh machine gets Zplugin > HST Bridge on the next ZBrush start.
-        more = W.QPushButton("More")
-        more.setAccessibleName("More GoZ actions")
-        more.setProperty("menuButton", True)
-        menu = W.QMenu(more)
-        menu.setToolTipsVisible(True)
-        for label, operation, tip in (
-                ("Send as New", lambda: self._goz_send(active=True),
-                 "GoZ fallback only: send selected meshes as new subtools into the tool open in ZBrush, ignoring the tool "
-                 "they were linked to. HST Bridge always works in the open tool."),
-                ("Receive Returned", bridge.goz_receive,
-                 "Import what ZBrush returned, if the automatic update did not run (for example another Maya held the port)."),
-                ("Reinstall ZBrush Plugin", bridge.zbrush_plugin_install,
-                 "Add HST Bridge to ZBrush again (Zplugin > HST Bridge). Takes effect after ZBrush restarts.")):
-            action = menu.addAction(label)
-            action.setToolTip(tip)
-            action.triggered.connect(lambda _=False, operation=operation: self._run(operation))
-        more.setMenu(menu)
         form.addRow("Send", self._row(
-            self._button("Mesh", self._goz_send, primary=True,
-                         tooltip="Send selected meshes. HST Bridge in the open ZBrush updates the subtool with the same name "
-                                 "in the open tool or adds a new one; without it GoZ is used. Each live copy pattern sends its "
-                                 "visible meshes as one SubTool and returns as a separate mesh beside the pattern."),
-            self._button("Faces", lambda: bridge.goz_send_piece(**self._goz_options()),
-                         tooltip="Send selected faces as a piece. It returns as a new object."),
-            more))
+            self._button("Objects", self._goz_send, primary=True,
+                         tooltip="Send the selected objects to ZBrush. Each updates the subtool with its name in the open tool, "
+                                 "or is added as a new subtool, and returns in place. A live copy pattern goes as one subtool "
+                                 "and returns as a separate mesh beside the pattern."),
+            self._button("Faces as Piece", lambda: bridge.goz_send_piece(**self._goz_options()),
+                         tooltip="Send only the selected faces as a separate piece. It returns as a new object beside the original.")))
         self.goz_checks = {}
         for key, label, tip in (
                 ("merge", "Merge vertices", "Weld coincident vertices on the sent copy. Open seams split when ZBrush subdivides."),
@@ -2178,8 +2160,24 @@ class Toolkit(W.QWidget):
             zbrush_state.setText(bridge.zbrush_status(check=True))
             return "ZBrush: " + zbrush_state.text()
 
-        form.addRow("ZBrush", self._row(zbrush_state, self._button(
-            "Check", check_zbrush, tooltip="Ask HST Bridge in the open ZBrush to answer. Nothing is sent.")))
+        more = W.QPushButton("More")
+        more.setAccessibleName("More ZBrush actions")
+        more.setProperty("menuButton", True)
+        menu = W.QMenu(more)
+        menu.setToolTipsVisible(True)
+        for label, operation, tip in (
+                ("Send as New Subtool (GoZ)", lambda: self._goz_send(active=True),
+                 "Send the selected objects through classic GoZ as new subtools into the tool open in ZBrush."),
+                ("Get from ZBrush", bridge.goz_receive,
+                 "Import what ZBrush sent back, if it did not arrive by itself (for example another Maya held the port)."),
+                ("Reinstall ZBrush Plugin", bridge.zbrush_plugin_install,
+                 "Add HST Bridge to ZBrush again (Zplugin > HST Bridge). Takes effect after ZBrush restarts.")):
+            action = menu.addAction(label)
+            action.setToolTip(tip)
+            action.triggered.connect(lambda _=False, operation=operation: self._run(operation))
+        more.setMenu(menu)
+        form.addRow("Status", self._row(zbrush_state, self._button(
+            "Check", check_zbrush, tooltip="Ask HST Bridge in the open ZBrush to answer. Nothing is sent."), more))
         self._section(form, "FBX / OBJ exchange")
         role = self._combo(assets.ROLES, "bridgeRole")
         file_format = self._combo(("FBX", "OBJ"), "bridgeFormat")

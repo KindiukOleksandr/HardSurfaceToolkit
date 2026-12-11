@@ -698,12 +698,12 @@ def run():
             try:
                 widget._review = lambda paths, allow_fix: (checked.append((paths, allow_fix)) or True, "Checked.")
                 bridge.goz_send = lambda paths, **_: sent.append(bridge.goz_targets(paths)) or "Sent test pattern."
-                click("Mesh")
+                click("Objects")
             finally:
                 bridge.goz_send, widget._review = original_send, original_review
             assert len(sent) == 1 and not sent[0][0] and list(sent[0][1]) == [ring], sent
             assert len(checked[0][0]) == 8 and checked[0][1] is False, checked
-            print("HST_UI_PASS: 9 sizes; contrast, Assets sync, Measure, Model, Radial, Edit Source + Undo, GoZ Mesh, Bridge export, preflight block, history")
+            print("HST_UI_PASS: 9 sizes; contrast, Assets sync, Measure, Model, Radial, Edit Source + Undo, ZBrush Objects, Bridge export, preflight block, history")
         finally:
             page.shutdown()
             widget.close()
